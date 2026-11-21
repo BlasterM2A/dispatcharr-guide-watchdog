@@ -113,7 +113,7 @@ class PluginStorage(unittest.TestCase):
         result = gw.Plugin().run("report", {}, {"data_dir": str(self.data_dir)})
         self.assertIn("Checked 2026-11-21T12:00", result["message"])
         self.assertEqual(gw._data_dir(), str(self.data_dir))
-        self.assertEqual(gw.Plugin.version, "1.2.1")
+        self.assertEqual(gw.Plugin.version, "1.2.2")
         self.assertNotIn("filesystem_write", gw.Plugin.capabilities)
 
     def test_scheduled_path_uses_plugin_manager(self):
@@ -174,7 +174,7 @@ class PluginStorage(unittest.TestCase):
 
     def test_missing_legacy_directory_is_ok(self):
         self.assertEqual(gw._data_dir(), str(self.data_dir))
-        self.assertEqual(list(self.data_dir.iterdir()), [])
+        self.assertEqual([p for p in self.data_dir.iterdir() if p.name != ".migration.lock"], [])
 
 
 if __name__ == "__main__":

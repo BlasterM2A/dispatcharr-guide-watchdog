@@ -84,9 +84,10 @@ def _migrate_state(data_dir):
 
     os.makedirs(data_dir, exist_ok=True)
     # Actions and scheduled checks may start in different processes.
-    dir_fd = os.open(data_dir, os.O_RDONLY)
+    # A lock file opened with the plugin-local open keeps the migration inside plugin storage.
+    lock = open(os.path.join(data_dir, ".migration.lock"), "a", encoding="utf-8")
     try:
-        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX)
         if os.path.exists(complete):
             return
         interrupted = os.path.exists(pending)
@@ -114,7 +115,7 @@ def _migrate_state(data_dir):
                 LOGGER.info("Migrated legacy plugin state: %s", dest)
         os.replace(pending, complete)
     finally:
-        os.close(dir_fd)
+        lock.close()
 
 
 def _data_dir():
@@ -361,7 +362,7 @@ def scheduled_check():
 
 class Plugin:
     name = "Guide Watchdog"
-    version = "1.2.1"
+    version = "1.2.2"
     description = ("Alerts by Telegram/email when an EPG source errors, stops refreshing or is about to run out of "
                    "listings, or guide coverage drops; one alert when it starts, one when it clears.")
     author = "funkasaur"
