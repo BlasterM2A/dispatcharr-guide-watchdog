@@ -1,4 +1,14 @@
-# Guide Watchdog for Dispatcharr
+<h1 align="center">Guide Watchdog for Dispatcharr</h1>
+
+<p align="center">Detect stale or incomplete TV guide data in Dispatcharr.</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/funkasaur/dispatcharr-guide-watchdog"></a>
+  <a href="https://github.com/funkasaur/dispatcharr-guide-watchdog/commits/"><img alt="Last commit" src="https://img.shields.io/github/last-commit/funkasaur/dispatcharr-guide-watchdog"></a>
+  <a href="https://github.com/funkasaur/dispatcharr-guide-watchdog/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/funkasaur/dispatcharr-guide-watchdog"></a>
+</p>
+
+## Overview
 
 A [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) plugin that tells you when your TV guide is about to
 break, before viewers see "No information" everywhere.
@@ -6,6 +16,20 @@ break, before viewers see "No information" everywhere.
 When a provider's XMLTV feed starts returning 403/404, stops updating, or gets shorter, Dispatcharr keeps the old
 listings until they run out and then quietly shows placeholders. Guide Watchdog checks every EPG source on a schedule
 and after each EPG refresh or error, and sends one alert when a problem starts and one when it clears.
+
+## Features
+
+- Checks source freshness, listing horizons and channel coverage.
+- Sends alerts when issues start and clear.
+
+## Repository structure
+
+```text
+dispatcharr-guide-watchdog/
+├── guide_watchdog/  # Plugin source, manifest and logo
+├── build.py         # Versioned plugin ZIP builder
+└── tests/           # Offline unit tests
+```
 
 ## What it checks
 
