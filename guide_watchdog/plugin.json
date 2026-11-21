@@ -1,0 +1,176 @@
+{
+  "name": "Guide Watchdog",
+  "version": "1.2.0",
+  "description": "Alerts by Telegram/email when an EPG source errors, stops refreshing or is about to run out of listings, or guide coverage drops; one alert when it starts, one when it clears.",
+  "author": "funkasaur",
+  "help_url": "https://github.com/funkasaur/dispatcharr-guide-watchdog",
+  "license": "MIT",
+  "repo_url": "https://github.com/funkasaur/dispatcharr-guide-watchdog",
+  "manifest_version": 2,
+  "min_dispatcharr_version": "v0.34.0",
+  "capabilities": [
+    "background_tasks",
+    "outbound_network",
+    "filesystem_write"
+  ],
+  "fields": [
+    {
+      "id": "check_interval_hours",
+      "label": "Check every (hours)",
+      "type": "number",
+      "default": 3
+    },
+    {
+      "id": "stale_hours",
+      "label": "Source stale after (hours without a successful refresh)",
+      "type": "number",
+      "default": 36
+    },
+    {
+      "id": "horizon_hours",
+      "label": "Warn when a source's listings end within (hours)",
+      "type": "number",
+      "default": 12
+    },
+    {
+      "id": "coverage_hours",
+      "label": "Coverage window (hours ahead)",
+      "type": "number",
+      "default": 24,
+      "help_text": "A channel counts as covered if it has any listing in this window. Short windows dip every day where a provider's file ends."
+    },
+    {
+      "id": "coverage_drop_points",
+      "label": "Alert when coverage drops by (percentage points)",
+      "type": "number",
+      "default": 15
+    },
+    {
+      "id": "ignore_sources",
+      "label": "Ignore sources (comma-separated names)",
+      "type": "string",
+      "default": "",
+      "help_text": "Sources you have switched off on purpose and do not want reported."
+    },
+    {
+      "id": "info_notify",
+      "type": "info",
+      "label": "Alerts",
+      "description": "Telegram needs outbound HTTPS; email needs outbound SMTP (587/465), which some VPS hosts block."
+    },
+    {
+      "id": "server_label",
+      "label": "Server label",
+      "type": "string",
+      "default": "",
+      "help_text": "Name used in alerts, e.g. Living room. Empty = hostname."
+    },
+    {
+      "id": "telegram_bot_token",
+      "label": "Telegram bot token",
+      "type": "string",
+      "input_type": "password",
+      "default": ""
+    },
+    {
+      "id": "telegram_chat_id",
+      "label": "Telegram chat id",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "id": "notify_email",
+      "label": "Email to (comma-separated)",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "id": "smtp_host",
+      "label": "SMTP host",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "id": "smtp_port",
+      "label": "SMTP port",
+      "type": "number",
+      "default": 587
+    },
+    {
+      "id": "smtp_security",
+      "label": "SMTP security",
+      "type": "select",
+      "default": "starttls",
+      "options": [
+        {
+          "value": "starttls",
+          "label": "STARTTLS"
+        },
+        {
+          "value": "ssl",
+          "label": "SSL/TLS"
+        },
+        {
+          "value": "none",
+          "label": "None"
+        }
+      ]
+    },
+    {
+      "id": "smtp_username",
+      "label": "SMTP username",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "id": "smtp_password",
+      "label": "SMTP password",
+      "type": "string",
+      "input_type": "password",
+      "default": ""
+    }
+  ],
+  "actions": [
+    {
+      "id": "check_now",
+      "label": "Check now",
+      "description": "Check every EPG source and guide coverage now; alerts on new problems.",
+      "button_label": "Check",
+      "button_color": "blue"
+    },
+    {
+      "id": "report",
+      "label": "Report",
+      "description": "Per-source status, newest listing, channels assigned, coverage.",
+      "button_label": "Show"
+    },
+    {
+      "id": "apply_schedule",
+      "label": "Apply schedule",
+      "description": "Create or update the periodic check (run after changing the interval).",
+      "button_label": "Apply"
+    },
+    {
+      "id": "test_alert",
+      "label": "Send test alert",
+      "description": "Send a test message to the configured Telegram chat and email.",
+      "button_label": "Test"
+    },
+    {
+      "id": "status",
+      "label": "Status",
+      "description": "Last check, open problems and schedule.",
+      "button_label": "Status"
+    },
+    {
+      "id": "on_epg_event",
+      "label": "After EPG refresh/error (automatic)",
+      "description": "Runs by itself when an EPG source refreshes or fails.",
+      "events": [
+        "epg_refresh",
+        "epg_error"
+      ],
+      "button_label": "Run"
+    }
+  ]
+}
