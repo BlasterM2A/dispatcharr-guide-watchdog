@@ -60,7 +60,6 @@ Requires Dispatcharr 0.34.0 or later.
 |---|---|
 | Run background tasks | The periodic check runs on Celery beat. |
 | Access external network services | Only the optional Telegram/email alerts. There is no telemetry. |
-| Write outside plugin storage | Alert state in `/data/plugin_data/guide_watchdog`. |
 
 ## Settings
 
@@ -78,6 +77,13 @@ Requires Dispatcharr 0.34.0 or later.
 
 Check now · Report · Apply schedule · Send test alert · Status. A check also runs by itself after Dispatcharr's EPG
 refresh/error events.
+
+## Storage
+
+Guide coverage and alert state live in Dispatcharr's plugin data directory. The default paths are
+`/data/plugins/_data/guide-watchdog/` for a registry install or `/data/plugins/_data/guide_watchdog/` for a ZIP import.
+On first use of an empty state directory, the plugin copies saved state once from
+`/data/plugin_data/guide_watchdog/` if present.
 
 ## Development
 

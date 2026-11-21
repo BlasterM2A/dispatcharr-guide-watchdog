@@ -11,9 +11,11 @@ and one when it clears:
 EPG Janitor's watchdog can refresh stale sources; this one tells you about it.
 """
 import datetime
+import fcntl
 import json
 import logging
 import os
+import shutil
 import smtplib
 import ssl
 import urllib.parse
@@ -24,8 +26,8 @@ from celery import shared_task
 
 PLUGIN_KEY = "guide_watchdog"
 TASK_NAME = "guide_watchdog.scheduled_check"
-DATA_DIR = "/data/plugin_data/guide_watchdog"
-STATE = os.path.join(DATA_DIR, "state.json")
+LEGACY_DATA_DIR = os.path.join("/data/plugin_data", PLUGIN_KEY)
+_context_data_dir = None
 LOGGER = logging.getLogger("plugins.guide_watchdog")
 # 2 = coverage over channels on a real (non-dummy, non-ignored) source; 1.0.0 divided by all visible channels.
 COVERAGE_BASIS = 2
@@ -72,6 +74,73 @@ ACTIONS = [
 
 def _now():
     return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _migrate_state(data_dir):
+    pending = os.path.join(data_dir, ".legacy-migration")
+    complete = os.path.join(data_dir, ".legacy-migrated")
+    if os.path.exists(complete):
+        return
+
+    os.makedirs(data_dir, exist_ok=True)
+    # Actions and scheduled checks may start in different processes.
+    dir_fd = os.open(data_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        if os.path.exists(complete):
+            return
+        interrupted = os.path.exists(pending)
+        if not interrupted and any(name.endswith(".json") for name in os.listdir(data_dir)):
+            return
+        try:
+            names = sorted(name for name in os.listdir(LEGACY_DATA_DIR) if name.endswith(".json"))
+        except FileNotFoundError:
+            if interrupted:
+                raise
+            return
+        if not names:
+            return
+        if not interrupted:
+            with open(pending, "x", encoding="utf-8"):
+                pass
+        # Resume interrupted copies without replacing anything already published.
+        tmp = pending + ".tmp"
+        for name in names:
+            dest = os.path.join(data_dir, name)
+            if not os.path.exists(dest):
+                with open(os.path.join(LEGACY_DATA_DIR, name), "rb") as src, open(tmp, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                os.replace(tmp, dest)
+                LOGGER.info("Migrated legacy plugin state: %s", dest)
+        os.replace(pending, complete)
+    finally:
+        os.close(dir_fd)
+
+
+def _data_dir():
+    data_dir = _context_data_dir
+    if not data_dir:
+        try:
+            from apps.plugins.loader import PluginManager
+            plugin = PluginManager.get().get_plugin(PLUGIN_KEY)
+            data_dir = plugin.data_dir if plugin else None
+        except Exception:
+            LOGGER.warning("Could not look up Dispatcharr plugin storage", exc_info=True)
+        if not data_dir:
+            # Managed installs keep the registry slug in the config even before discovery.
+            storage_key = PLUGIN_KEY
+            try:
+                from apps.plugins.models import PluginConfig
+                cfg = PluginConfig.objects.filter(key=PLUGIN_KEY).first()
+                if cfg and cfg.slug not in ("", ".", "..") and os.path.basename(cfg.slug) == cfg.slug:
+                    storage_key = cfg.slug
+            except Exception:
+                LOGGER.debug("Could not load plugin storage slug", exc_info=True)
+            plugins_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            data_dir = os.path.join(plugins_dir, "_data", storage_key)
+            LOGGER.warning("Using fallback plugin storage: %s", data_dir)
+    _migrate_state(data_dir)
+    return data_dir
 
 
 def _load_json(path, default):
@@ -216,8 +285,9 @@ def _problems(snap, settings, prev_cov):
 
 
 def _do_check(settings, trigger):
+    state_path = os.path.join(_data_dir(), "state.json")
     snap = _collect(settings)
-    state = _load_json(STATE, {})
+    state = _load_json(state_path, {})
     prev = state.get("problems", {})
     if state.get("coverage_basis") != COVERAGE_BASIS:
         # Old numbers are on another scale: start the baseline over and drop the old coverage problem quietly.
@@ -249,14 +319,14 @@ def _do_check(settings, trigger):
         _system_event("guide_watchdog_alert", new=len(new), cleared=len(cleared), open=len(probs), trigger=trigger, delivery_errors=errs)
 
     state.update({"problems": probs, "last": snap, "last_trigger": trigger})
-    _save_json(STATE, state)
+    _save_json(state_path, state)
     msg = "\n".join(f"• {v}" for v in probs.values()) or "No problems."
     return {"status": "warning" if probs else "ok",
             "message": f"{msg}\n\nCoverage {snap['coverage_pct']}% ({snap['covered']}/{snap['channels_with_epg']} channels on real sources)."}
 
 
 def _report():
-    st = _load_json(STATE, {})
+    st = _load_json(os.path.join(_data_dir(), "state.json"), {})
     snap = st.get("last")
     if not snap:
         return {"status": "ok", "message": "No check has run yet."}
@@ -291,7 +361,7 @@ def scheduled_check():
 
 class Plugin:
     name = "Guide Watchdog"
-    version = "1.2.0"
+    version = "1.2.1"
     description = ("Alerts by Telegram/email when an EPG source errors, stops refreshing or is about to run out of "
                    "listings, or guide coverage drops; one alert when it starts, one when it clears.")
     author = "funkasaur"
@@ -300,13 +370,14 @@ class Plugin:
     repo_url = "https://github.com/funkasaur/dispatcharr-guide-watchdog"
     manifest_version = 2
     min_dispatcharr_version = "v0.34.0"
-    # background_tasks: check every few hours on Celery beat; outbound_network: optional Telegram/SMTP alerts;
-    # filesystem_write: alert state under /data/plugin_data/guide_watchdog.
-    capabilities = ["background_tasks", "outbound_network", "filesystem_write"]
+    # background_tasks: check every few hours on Celery beat; outbound_network: optional Telegram/SMTP alerts.
+    capabilities = ["background_tasks", "outbound_network"]
     fields = FIELDS
     actions = ACTIONS
 
     def run(self, action, params, context):
+        global _context_data_dir
+        _context_data_dir = context.get("data_dir") or _context_data_dir
         settings = context.get("settings", {})
         if action == "check_now":
             return _do_check(settings, "manual")
@@ -317,7 +388,7 @@ class Plugin:
         if action == "apply_schedule":
             return {"status": "ok", "message": _ensure_schedule(settings)}
         if action == "status":
-            st = _load_json(STATE, {})
+            st = _load_json(os.path.join(_data_dir(), "state.json"), {})
             try:
                 from django_celery_beat.models import PeriodicTask
                 pt = PeriodicTask.objects.filter(task=TASK_NAME).first()
