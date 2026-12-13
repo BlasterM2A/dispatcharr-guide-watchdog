@@ -59,9 +59,10 @@
     },
     {
       "id": "m3u_fail_count",
-      "label": "Alert after consecutive M3U refresh failures",
+      "label": "Alert after M3U error checks",
       "type": "number",
-      "default": 2
+      "default": 2,
+      "help_text": "Checks at least 30 seconds apart that see an error without a successful refresh between them."
     },
     {
       "id": "m3u_stale_hours",
@@ -179,7 +180,7 @@
     {
       "id": "apply_schedule",
       "label": "Apply schedule",
-      "description": "Create or update the periodic check (run after changing the interval).",
+      "description": "Set up the guide and refresh health checks. Run after install, upgrade or an interval change.",
       "button_label": "Apply"
     },
     {

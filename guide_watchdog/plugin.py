@@ -2,13 +2,13 @@
 
 When a provider's XMLTV feed starts returning 403/404, Dispatcharr's guide quietly falls back to
 placeholders and nothing alerts. This plugin checks every EPG source on a schedule and
-after each EPG refresh/error, and sends an alert when a problem starts
+after successful EPG refreshes. A short refresh-health poll alerts when a problem starts
 and one when it clears:
   - a source is in error, or has not refreshed for too long
   - a source's newest programme ends within the horizon (guide about to run out)
   - visible channels are assigned to a disabled/erroring source
   - the share of visible channels with listings in the next hours drops sharply
-  - an M3U account fails consecutive refreshes or goes too long without a successful refresh
+  - an M3U account stays in error across checks or goes too long without a successful refresh
 EPG Janitor's watchdog can refresh stale sources; this one tells you about it.
 """
 import datetime
@@ -244,6 +244,8 @@ def notify(urls_text, subject, text, timeout=20):
 
 PLUGIN_KEY = "guide_watchdog"
 TASK_NAME = "guide_watchdog.scheduled_check"
+REFRESH_TASK_NAME = "guide_watchdog.scheduled_refresh_check"
+REFRESH_CHECK_SECONDS = 30
 LEGACY_DATA_DIR = os.path.join("/data/plugin_data", PLUGIN_KEY)
 _context_data_dir = None
 LOGGER = logging.getLogger("plugins.guide_watchdog")
@@ -278,7 +280,8 @@ FIELDS = [
     {"id": "ignore_sources", "label": "Ignore sources (comma-separated names)", "type": "string", "default": "",
      "help_text": "Sources you have switched off on purpose and do not want reported."},
     {"id": "m3u_enabled", "label": "Watch M3U refreshes", "type": "boolean", "default": True},
-    {"id": "m3u_fail_count", "label": "Alert after consecutive M3U refresh failures", "type": "number", "default": 2},
+    {"id": "m3u_fail_count", "label": "Alert after M3U error checks", "type": "number", "default": 2,
+     "help_text": "Checks at least 30 seconds apart that see an error without a successful refresh between them."},
     {"id": "m3u_stale_hours", "label": "M3U stale after (hours)", "type": "number", "default": 0,
      "help_text": "0 = twice each account's refresh interval. Accounts with interval 0 skip the automatic stale check."},
     {"id": "ignore_m3u_accounts", "label": "Ignore M3U accounts (comma-separated names)", "type": "string", "default": ""},
@@ -288,7 +291,7 @@ ACTIONS = [
     {"id": "check_now", "label": "Check now", "description": "Check EPG sources, guide coverage and M3U refresh health now.",
      "button_label": "Check", "button_color": "blue"},
     {"id": "report", "label": "Report", "description": "EPG source status, guide coverage and M3U refresh health.", "button_label": "Show"},
-    {"id": "apply_schedule", "label": "Apply schedule", "description": "Create or update the periodic check (run after changing the interval).",
+    {"id": "apply_schedule", "label": "Apply schedule", "description": "Set up the guide and refresh health checks. Run after install, upgrade or an interval change.",
      "button_label": "Apply"},
     {"id": "test_alert", "label": "Send test alert", "description": "Send a test message to all configured destinations.", "button_label": "Test"},
     {"id": "status", "label": "Status", "description": "Last check, open problems and schedule.", "button_label": "Status"},
@@ -584,15 +587,49 @@ def _load_state(path, settings):
     return state
 
 
-def _check_epg(settings, state, prev, trigger):
+def _epg_error_keys(sources, previous):
+    return {key for key, status in sources if status == "error"
+            or (key in previous and status in ("fetching", "parsing"))}
+
+
+def _check_epg(settings, state, prev, trigger, refresh_only):
+    previous_errors = set(state.get("epg_errors", []))
+    if "epg_errors" not in state:
+        previous_errors = {f"src{s['id']}" for s in (state.get("last") or {}).get("sources", [])
+                           if s["active"] and not s["ignored"] and s["status"] == "error"}
+    if refresh_only:
+        from apps.epg.models import EPGSource
+
+        ignored = {name.strip().lower() for name in (settings.get("ignore_sources") or "").split(",")}
+        rows = EPGSource.objects.filter(is_active=True).exclude(source_type="dummy").values_list("id", "name", "status")
+        errors = _epg_error_keys(((f"src{pk}", status) for pk, name, status in rows if name.lower() not in ignored),
+                                 previous_errors)
+        if errors == previous_errors:
+            return {key: text for key, text in prev.items() if not key.startswith("m3u")}
+
     snap = _collect(settings)
+    statuses = {f"src{s['id']}": s["status"] for s in snap["sources"] if s["active"] and not s["ignored"]}
+    errors = _epg_error_keys(statuses.items(), previous_errors)
+    state["epg_errors"] = sorted(errors)
+    base_cov = state.get("coverage_baseline") if state.get("coverage_basis") == COVERAGE_BASIS else None
+    probs = _problems(snap, settings, None if refresh_only else base_cov)
+    for key in errors & prev.keys():
+        # A retry in progress leaves the open error in place until it finishes.
+        if statuses[key] != "error":
+            probs[key] = prev[key]
+    if refresh_only:
+        result = {key: text for key, text in prev.items() if not key.startswith("m3u")}
+        for key in previous_errors | errors:
+            result.pop(key, None)
+            if key in probs:
+                result[key] = probs[key]
+        return result
+
     if state.get("coverage_basis") != COVERAGE_BASIS:
         # Old numbers are on another scale: start the baseline over and drop the old coverage problem quietly.
         state.update({"coverage_basis": COVERAGE_BASIS, "coverage_baseline": None, "coverage_low": 0})
         prev.pop("coverage", None)
     # Coverage baseline only moves up slowly, so a gradual slide still trips the alert.
-    base_cov = state.get("coverage_baseline")
-    probs = _problems(snap, settings, base_cov)
     # A coverage drop must show on two checks in a row before it alerts (one-off dips clear on the next refresh).
     state["coverage_low"] = state.get("coverage_low", 0) + 1 if "coverage" in probs else 0
     if "coverage" in probs and state["coverage_low"] < 2 and "coverage" not in prev:
@@ -604,18 +641,6 @@ def _check_epg(settings, state, prev, trigger):
     return probs
 
 
-def _m3u_failures(account, since, through, after_id):
-    from django.db.models import Count, Max
-    from core.models import SystemEvent
-
-    # Core already records each failed refresh. Read only the count and cursor
-    # so the raw details never travel through a Watchdog task or state file.
-    return SystemEvent.objects.filter(
-        event_type="m3u_error", details__account_name=account.name,
-        timestamp__gt=since, timestamp__lte=through, pk__gt=after_id,
-    ).aggregate(count=Count("pk"), last_id=Max("pk"))
-
-
 def _check_m3u(settings, state, prev, event_account):
     now = _now()
     accounts = []
@@ -623,7 +648,10 @@ def _check_m3u(settings, state, prev, event_account):
         from apps.m3u.models import M3UAccount
 
         ignored = {name.strip().lower() for name in (settings.get("ignore_m3u_accounts") or "").split(",")}
-        accounts = [account for account in M3UAccount.objects.filter(is_active=True, locked=False).order_by("name")
+        rows = M3UAccount.objects.filter(is_active=True, locked=False).only(
+            "id", "name", "status", "last_message", "updated_at", "created_at", "refresh_interval",
+        ).order_by("name")
+        accounts = [account for account in rows
                     if account.name.lower() not in ignored]
 
     if event_account is not None and not any(account.name == event_account for account in accounts):
@@ -638,23 +666,26 @@ def _check_m3u(settings, state, prev, event_account):
         old = previous.get(key, {})
         updated = account.updated_at.isoformat() if account.updated_at else None
         since = account.updated_at or account.created_at
-        count, last_id, reason = 0, 0, None
-        if account.status != "success" and old.get("updated") == updated and "last_error_id" in old:
-            count, last_id, reason = old["failures"], old["last_error_id"], old["reason"]
+        count, observed, reason = 0, None, None
+        if account.status in ("error", "fetching", "parsing") and old.get("updated") == updated:
+            count, observed, reason = old.get("failures", 0), old.get("error_checked"), old.get("reason")
         if account.status == "error":
-            failures = _m3u_failures(account, since, now, last_id)
-            if failures["count"]:
-                count += failures["count"]
-                last_id = failures["last_id"]
-                reason = _refresh_reason(account.last_message)
+            reason = _refresh_reason(account.last_message)
+            # A success hook can arrive while a later attempt is in error. It
+            # can reconcile recovery from current rows but cannot count an error.
+            if event_account is None and (not observed or
+                    (now - datetime.datetime.fromisoformat(observed)).total_seconds() >= REFRESH_CHECK_SECONDS):
+                # Preserve previously confirmed failures when upgrading from event counting.
+                count = count + 1 if observed else max(1, count)
+                observed = now.isoformat()
 
         observations[key] = {
             "name": account.name, "status": account.status, "failures": count,
-            "last_error_id": last_id, "reason": reason, "updated": updated,
+            "error_checked": observed, "reason": reason, "updated": updated,
         }
         issues = []
         if count >= threshold:
-            issues.append(f"{account.name}: refresh failed {count} times in a row ({_reason_text(reason)})")
+            issues.append(f"{account.name}: refresh error on {count} checks ({_reason_text(reason)})")
         limit = stale_hours or 2 * account.refresh_interval
         hours_since_success = (now - since).total_seconds() / 3600
         if limit > 0 and hours_since_success > limit:
@@ -675,7 +706,7 @@ def _coverage_text(snap, settings):
             f"in the next {settings.get('coverage_hours') or 24} h ({snap['coverage_pct']}%).")
 
 
-def _do_check(settings, trigger, event_account=None):
+def _do_check(settings, trigger, event_account=None, refresh_only=False):
     data_dir = _data_dir(settings)
     state_path = os.path.join(data_dir, "state.json")
     with open(os.path.join(data_dir, ".state.lock"), "a", encoding="utf-8") as lock:
@@ -688,7 +719,7 @@ def _do_check(settings, trigger, event_account=None):
         if event_account is not None:
             probs = {key: text for key, text in prev.items() if not key.startswith("m3u")}
         else:
-            probs = _check_epg(settings, state, prev, trigger)
+            probs = _check_epg(settings, state, prev, trigger, refresh_only)
         probs.update(m3u_probs)
 
         new = {key: text for key, text in probs.items() if key not in prev}
@@ -718,7 +749,7 @@ def _m3u_status(state):
     for account in state.get("m3u", {}).values():
         status = account["status"]
         if account["failures"]:
-            status += f", {account['failures']} confirmed failure(s)"
+            status += f", error on {account['failures']} check(s)"
         elif status == "error":
             status = "observed error, not yet confirmed"
         updated = str(account["updated"])[:16] if account["updated"] else "never"
@@ -752,7 +783,13 @@ def _ensure_schedule(settings):
     # the thread-pool dvr worker has them.
     PeriodicTask.objects.update_or_create(name="Guide Watchdog check",
                                           defaults={"task": TASK_NAME, "interval": every, "crontab": None, "enabled": True, "queue": "dvr"})
-    return f"Checks every {hours} h."
+    refresh, _ = IntervalSchedule.objects.get_or_create(every=REFRESH_CHECK_SECONDS, period=IntervalSchedule.SECONDS)
+    PeriodicTask.objects.update_or_create(
+        name="Guide Watchdog refresh health",
+        defaults={"task": REFRESH_TASK_NAME, "interval": refresh, "crontab": None, "enabled": True,
+                  "queue": "dvr", "expire_seconds": REFRESH_CHECK_SECONDS},
+    )
+    return f"Guide checks every {hours} h. Refresh health checks every {REFRESH_CHECK_SECONDS} s."
 
 
 @shared_task(name=TASK_NAME)
@@ -761,6 +798,13 @@ def scheduled_check():
     if not enabled:
         return "disabled"
     return _do_check(settings, "schedule")["message"]
+
+
+@shared_task(name=REFRESH_TASK_NAME, ignore_result=True)
+def scheduled_refresh_check():
+    settings, enabled = _settings_from_db()
+    if enabled:
+        _do_check(settings, "refresh health schedule", refresh_only=True)
 
 
 class Plugin:
@@ -774,7 +818,7 @@ class Plugin:
     repo_url = "https://github.com/funkasaur/dispatcharr-guide-watchdog"
     manifest_version = 2
     min_dispatcharr_version = "v0.34.0"
-    # background_tasks: check every few hours on Celery beat; outbound_network: optional alerts.
+    # background_tasks: guide and refresh health schedules; outbound_network: optional alerts.
     capabilities = ["background_tasks", "outbound_network"]
     fields = FIELDS
     actions = ACTIONS
@@ -802,8 +846,11 @@ class Plugin:
             st = _load_state(os.path.join(_data_dir(settings), "state.json"), settings)
             try:
                 from django_celery_beat.models import PeriodicTask
-                pt = PeriodicTask.objects.filter(task=TASK_NAME).first()
-                sched = f"{pt.interval} enabled={pt.enabled} last_run={pt.last_run_at}" if pt else "not scheduled"
+                def schedule_status(task_name):
+                    pt = PeriodicTask.objects.filter(task=task_name).first()
+                    return f"{pt.interval} enabled={pt.enabled} last_run={pt.last_run_at}" if pt else "not scheduled"
+
+                sched = f"Guide: {schedule_status(TASK_NAME)}\nRefresh health: {schedule_status(REFRESH_TASK_NAME)}"
             except Exception:
                 sched = "unknown"
             snap = st.get("last") or {}
@@ -811,7 +858,7 @@ class Plugin:
             return {"status": "ok", "message": f"Last check: {str(snap.get('checked'))[:16]} UTC ({st.get('last_trigger')})\n"
                                                f"Coverage {snap.get('coverage_pct')}% ({snap.get('covered')}/{snap.get('channels_with_epg')} on real sources), "
                                                f"baseline {st.get('coverage_baseline')}%, low checks {st.get('coverage_low', 0)}\n"
-                                               f"Open: {probs}\nSchedule: {sched}" + _m3u_status(st)}
+                                               f"Open: {probs}\nSchedules\n{sched}" + _m3u_status(st)}
         if action == "test_alert":
             if not _notify_urls(settings):
                 return {"status": "error", "message": "No notification destinations configured."}

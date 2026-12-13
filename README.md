@@ -14,13 +14,14 @@ A [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) plugin that tells yo
 break, before viewers see "No information" everywhere.
 
 When a provider's XMLTV feed starts returning 403/404, stops updating, or gets shorter, Dispatcharr keeps the old
-listings until they run out and then quietly shows placeholders. Guide Watchdog checks EPG sources and M3U accounts
-on a schedule and after successful refresh events. It sends one alert when a problem starts and one when it clears.
+listings until they run out and then quietly shows placeholders. Guide Watchdog checks refresh health every 30 seconds,
+with full guide checks on a separate schedule and after successful EPG refreshes. It sends one alert when a problem
+starts and one when it clears.
 
 ## Features
 
 - Checks source freshness, listing horizons and channel coverage.
-- Checks M3U accounts for consecutive refresh failures and stale data.
+- Checks M3U accounts for persistent refresh errors and stale data.
 - Sends problem and recovery alerts to all configured destinations.
 
 ## Repository structure
@@ -41,18 +42,20 @@ dispatcharr-guide-watchdog/
   percentage points compared with its usual level. Coverage counts real sources only (not dummy EPGs), and a drop
   must be seen on two checks in a row before it alerts, so a refresh in progress does not trigger it.
 
-M3U checks cover active, unlocked accounts outside the ignore list. When an account is in error, Watchdog counts distinct
-failures from Dispatcharr’s existing system event history since the last successful refresh (or account creation).
-**Report** and **Status** show an error with no counted failures as “observed error, not yet confirmed.”
-The account’s successful refresh timestamp starts a new count. Failures that age out of Dispatcharr’s event history
-before a check can be missed. Watchdog observes EPG and M3U failures on scheduled or manual checks, or when a successful
-refresh triggers a check that covers the failing source or account.
+M3U checks cover active, unlocked accounts outside the ignore list. Watchdog counts observations of an account in error
+at least 30 seconds apart. The default of two observations alerts for a persistent error within about a minute under
+normal scheduling. A single failed attempt that leaves the account in error can satisfy the threshold. A successful
+refresh starts a new count, even if the account returns to error before the next check. A retry in progress preserves
+the count and any open warning. **Report** and **Status** show the number of error checks.
 The stale check uses the time of the last successful refresh, or the account creation time before the first success.
 Removing, disabling or ignoring an account quietly drops its open problems.
 
-A repeated failure can read “Playlist 1: refresh failed 2 times in a row (HTTP 403).” A stale account can read
+A persistent error can read “Playlist 1: refresh error on 2 checks (HTTP 403).” A stale account can read
 “Playlist 1: no successful refresh for 12 h.” EPG and M3U error alerts use short reasons such as “timed out” or
-“refresh error (see Dispatcharr).” Guide Watchdog reads source, channel and account data.
+“refresh error (see Dispatcharr).” The refresh check reads account and source status directly, so event history
+retention does not affect detection. It picks up EPG errors on the next poll and leaves the coverage debounce on the
+full guide check cadence. Watchdog subscribes to successful refresh events. It classifies error text from account and
+source rows in memory and stores only the short reason.
 
 ## Install
 
@@ -61,7 +64,8 @@ A repeated failure can read “Playlist 1: refresh failed 2 times in a row (HTTP
    Dispatcharr → Plugins (or build it with `python3 build.py`).
 2. Approve the requested capabilities and enable **Guide Watchdog**.
 3. On upgrade, use **Reload All Plugins** in Dispatcharr → Plugins after enabling the imported version.
-4. Configure notification destinations, press **Send test alert**, then **Apply schedule**.
+4. Configure notification destinations, press **Send test alert**, then **Apply schedule**. On upgrade, apply the
+   schedule again to create the 30-second refresh health check.
 5. Press **Check now** to see the current state.
 
 Requires Dispatcharr 0.34.0 or later.
@@ -70,21 +74,21 @@ Requires Dispatcharr 0.34.0 or later.
 
 | Capability | Why |
 |---|---|
-| Run background tasks | The periodic check runs on Celery beat. |
+| Run background tasks | Guide and refresh health checks run on Celery beat. |
 | Access external network services | Sends alerts to the notification destinations you configure. |
 
 ## Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Check every (hours) | 3 | Press **Apply schedule** after changing. |
+| Check every (hours) | 3 | Full guide check interval. Press **Apply schedule** after changing. |
 | Source stale after (hours) | 36 | Hours without a successful refresh. |
 | Warn when listings end within (hours) | 12 | Guide horizon per source. |
 | Coverage window (hours ahead) | 24 | A channel counts as covered with any listing in this window. |
 | Alert when coverage drops by (points) | 15 | Compared with the usual coverage. |
 | Ignore sources | blank | Comma-separated names of sources you switched off on purpose. |
 | Watch M3U refreshes | On | Check playlist refresh failures and freshness. |
-| Alert after consecutive M3U refresh failures | 2 | Number of confirmed failures before an alert. |
+| Alert after M3U error checks | 2 | Number of error observations, at least 30 seconds apart, before an alert. |
 | M3U stale after (hours) | 0 | Use twice the account's refresh interval. With both values at 0, skip the stale check. Set a positive value to apply the same limit to all watched accounts. |
 | Ignore M3U accounts | blank | Comma-separated account names. |
 | Notification URLs | blank | Masked field for one or more destinations. |
