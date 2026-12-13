@@ -292,10 +292,10 @@ ACTIONS = [
      "button_label": "Apply"},
     {"id": "test_alert", "label": "Send test alert", "description": "Send a test message to all configured destinations.", "button_label": "Test"},
     {"id": "status", "label": "Status", "description": "Last check, open problems and schedule.", "button_label": "Status"},
-    {"id": "on_epg_event", "label": "After EPG refresh/error (automatic)", "description": "Runs by itself when an EPG source refreshes or fails.",
-     "events": ["epg_refresh", "epg_error"], "button_label": "Run"},
-    {"id": "on_m3u_event", "label": "After M3U refresh/error (automatic)", "description": "Checks M3U refresh health after playlist events.",
-     "events": ["m3u_refresh", "m3u_error"], "button_label": "Run"},
+    {"id": "on_epg_event", "label": "After EPG refresh (automatic)", "description": "Runs after a successful EPG refresh.",
+     "events": ["epg_refresh"], "button_label": "Run"},
+    {"id": "on_m3u_event", "label": "After M3U refresh (automatic)", "description": "Checks M3U refresh health after a successful playlist refresh.",
+     "events": ["m3u_refresh"], "button_label": "Run"},
 ]
 
 
@@ -303,7 +303,7 @@ def _now():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
-def _migrate_state(data_dir):
+def _migrate_state(data_dir, settings):
     pending = os.path.join(data_dir, ".legacy-migration")
     complete = os.path.join(data_dir, ".legacy-migrated")
     if os.path.exists(complete):
@@ -335,17 +335,22 @@ def _migrate_state(data_dir):
         tmp = pending + ".tmp"
         for name in names:
             dest = os.path.join(data_dir, name)
-            if not os.path.exists(dest):
-                with open(os.path.join(LEGACY_DATA_DIR, name), "rb") as src, open(tmp, "wb") as dst:
+            if os.path.exists(dest):
+                continue
+            source = os.path.join(LEGACY_DATA_DIR, name)
+            if name == "state.json":
+                _save_json(dest, _load_state(source, settings))
+            else:
+                with open(source, "rb") as src, open(tmp, "wb") as dst:
                     shutil.copyfileobj(src, dst)
                 os.replace(tmp, dest)
-                LOGGER.info("Migrated legacy plugin state: %s", dest)
+            LOGGER.info("Migrated legacy plugin state: %s", dest)
         os.replace(pending, complete)
     finally:
         lock.close()
 
 
-def _data_dir():
+def _data_dir(settings=None):
     data_dir = _context_data_dir
     if not data_dir:
         try:
@@ -367,7 +372,7 @@ def _data_dir():
             plugins_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             data_dir = os.path.join(plugins_dir, "_data", storage_key)
             LOGGER.warning("Using fallback plugin storage: %s", data_dir)
-    _migrate_state(data_dir)
+    _migrate_state(data_dir, settings or {})
     return data_dir
 
 
@@ -599,7 +604,20 @@ def _check_epg(settings, state, prev, trigger):
     return probs
 
 
-def _check_m3u(settings, state, prev, event):
+def _m3u_failures(account, since, through, after_id):
+    from django.db.models import Count, Max
+    from core.models import SystemEvent
+
+    # Core already records each failed refresh. Read only the count and cursor
+    # so the raw details never travel through a Watchdog task or state file.
+    return SystemEvent.objects.filter(
+        event_type="m3u_error", details__account_name=account.name,
+        timestamp__gt=since, timestamp__lte=through, pk__gt=after_id,
+    ).aggregate(count=Count("pk"), last_id=Max("pk"))
+
+
+def _check_m3u(settings, state, prev, event_account):
+    now = _now()
     accounts = []
     if settings.get("m3u_enabled", True):
         from apps.m3u.models import M3UAccount
@@ -608,13 +626,9 @@ def _check_m3u(settings, state, prev, event):
         accounts = [account for account in M3UAccount.objects.filter(is_active=True, locked=False).order_by("name")
                     if account.name.lower() not in ignored]
 
-    if event:
-        event_name, payload = event
-        account_id = next((account.id for account in accounts if account.name == payload.get("account_name")), None)
-        if account_id is None:
-            return None
+    if event_account is not None and not any(account.name == event_account for account in accounts):
+        return None
 
-    now = _now()
     threshold = max(1, int(settings.get("m3u_fail_count") or 2))
     stale_hours = float(settings.get("m3u_stale_hours") or 0)
     previous = state.get("m3u", {})
@@ -622,29 +636,27 @@ def _check_m3u(settings, state, prev, event):
     for account in accounts:
         key = f"m3u{account.id}"
         old = previous.get(key, {})
-        last_failure = old.get("last_failure")
-        count, reason = old.get("failures", 0), old.get("reason")
-        if last_failure and account.updated_at and account.updated_at > datetime.datetime.fromisoformat(last_failure):
-            count, last_failure, reason = 0, None, None
-
-        if event and account.id == account_id:
-            if event_name == "m3u_refresh":
-                count, last_failure, reason = 0, None, None
-            elif account.status == "error":
-                count += 1
-                last_failure = now.isoformat()
-                reason = _refresh_reason(payload.get("message") or account.last_message)
+        updated = account.updated_at.isoformat() if account.updated_at else None
+        since = account.updated_at or account.created_at
+        count, last_id, reason = 0, 0, None
+        if account.status != "success" and old.get("updated") == updated and "last_error_id" in old:
+            count, last_id, reason = old["failures"], old["last_error_id"], old["reason"]
+        if account.status == "error":
+            failures = _m3u_failures(account, since, now, last_id)
+            if failures["count"]:
+                count += failures["count"]
+                last_id = failures["last_id"]
+                reason = _refresh_reason(account.last_message)
 
         observations[key] = {
             "name": account.name, "status": account.status, "failures": count,
-            "last_failure": last_failure, "reason": reason,
-            "updated": account.updated_at.isoformat() if account.updated_at else None,
+            "last_error_id": last_id, "reason": reason, "updated": updated,
         }
         issues = []
         if count >= threshold:
             issues.append(f"{account.name}: refresh failed {count} times in a row ({_reason_text(reason)})")
         limit = stale_hours or 2 * account.refresh_interval
-        hours_since_success = (now - (account.updated_at or account.created_at)).total_seconds() / 3600
+        hours_since_success = (now - since).total_seconds() / 3600
         if limit > 0 and hours_since_success > limit:
             issues.append(f"{account.name}: no successful refresh for {round(hours_since_success)} h")
         if issues:
@@ -663,17 +675,17 @@ def _coverage_text(snap, settings):
             f"in the next {settings.get('coverage_hours') or 24} h ({snap['coverage_pct']}%).")
 
 
-def _do_check(settings, trigger, m3u_event=None):
-    data_dir = _data_dir()
+def _do_check(settings, trigger, event_account=None):
+    data_dir = _data_dir(settings)
     state_path = os.path.join(data_dir, "state.json")
     with open(os.path.join(data_dir, ".state.lock"), "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = _load_state(state_path, settings)
         prev = state["problems"]
-        m3u_probs = _check_m3u(settings, state, prev, m3u_event)
+        m3u_probs = _check_m3u(settings, state, prev, event_account)
         if m3u_probs is None:
             return {"status": "ok", "message": "M3U event ignored."}
-        if m3u_event:
+        if event_account is not None:
             probs = {key: text for key, text in prev.items() if not key.startswith("m3u")}
         else:
             probs = _check_epg(settings, state, prev, trigger)
@@ -715,7 +727,7 @@ def _m3u_status(state):
 
 
 def _report(settings):
-    st = _load_state(os.path.join(_data_dir(), "state.json"), settings)
+    st = _load_state(os.path.join(_data_dir(settings), "state.json"), settings)
     snap = st.get("last")
     m3u = _m3u_status(st)
     problems = "\n".join(f"• {text}" for text in st["problems"].values())
@@ -779,15 +791,15 @@ class Plugin:
         if action == "on_m3u_event":
             event = params.get("event")
             payload = params.get("payload") or {}
-            if event not in ("m3u_refresh", "m3u_error") or not payload.get("account_name"):
+            if event != "m3u_refresh" or not payload.get("account_name"):
                 return {"status": "ok", "message": "M3U event ignored."}
-            return _do_check(settings, event, m3u_event=(event, payload))
+            return _do_check(settings, event, event_account=payload["account_name"])
         if action == "report":
             return _report(settings)
         if action == "apply_schedule":
             return {"status": "ok", "message": _ensure_schedule(settings)}
         if action == "status":
-            st = _load_state(os.path.join(_data_dir(), "state.json"), settings)
+            st = _load_state(os.path.join(_data_dir(settings), "state.json"), settings)
             try:
                 from django_celery_beat.models import PeriodicTask
                 pt = PeriodicTask.objects.filter(task=TASK_NAME).first()

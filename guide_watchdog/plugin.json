@@ -196,21 +196,19 @@
     },
     {
       "id": "on_epg_event",
-      "label": "After EPG refresh/error (automatic)",
-      "description": "Runs by itself when an EPG source refreshes or fails.",
+      "label": "After EPG refresh (automatic)",
+      "description": "Runs after a successful EPG refresh.",
       "events": [
-        "epg_refresh",
-        "epg_error"
+        "epg_refresh"
       ],
       "button_label": "Run"
     },
     {
       "id": "on_m3u_event",
-      "label": "After M3U refresh/error (automatic)",
-      "description": "Checks M3U refresh health after playlist events.",
+      "label": "After M3U refresh (automatic)",
+      "description": "Checks M3U refresh health after a successful playlist refresh.",
       "events": [
-        "m3u_refresh",
-        "m3u_error"
+        "m3u_refresh"
       ],
       "button_label": "Run"
     }

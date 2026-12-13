@@ -1,12 +1,19 @@
 """Guide Watchdog tests; no Django, Redis or Celery needed. Run: python3 -m unittest discover -s tests"""
+from __future__ import annotations
+
+import ast
+import base64
 import datetime
 import hashlib
 import importlib.util
 import json
+import logging
+import os
 import pathlib
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -15,9 +22,14 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NOTIFIER_SHA256 = "3726817ef2e680d6e8b66cd68745432db87a4bd1166bbd2fb03072ba485d80ad"
-celery = types.ModuleType("celery")
-celery.shared_task = lambda *a, **k: (lambda f: f)
-sys.modules.setdefault("celery", celery)
+DISPATCHARR_SOURCE = os.environ.get("DISPATCHARR_SOURCE")
+if DISPATCHARR_SOURCE:
+    from celery import Celery
+    from kombu.transport.memory import Channel as MemoryChannel
+else:
+    celery = types.ModuleType("celery")
+    celery.shared_task = lambda *a, **k: (lambda f: f)
+    sys.modules.setdefault("celery", celery)
 PLUGIN_PATH = ROOT / "guide_watchdog" / "plugin.py"
 spec = importlib.util.spec_from_file_location("_t_guide_watchdog", PLUGIN_PATH)
 gw = importlib.util.module_from_spec(spec)
@@ -177,13 +189,19 @@ class PluginStorage(unittest.TestCase):
     def test_migration_copies_once_and_leaves_legacy_state(self):
         self.legacy.mkdir()
         legacy = self.legacy / "state.json"
-        legacy.write_text('{"saved": true}')
+        original = {"saved": True, "last": {"checked": "2026-11-03T10:00:00+00:00", "sources": [{
+            "id": 1, "name": "Guide", "status": "error", "active": True, "ignored": False,
+            "message": "HTTP 401: https://example.com/?password=FakeCredential",
+        }]}, "problems": {"src1": "FakeCredential"}}
+        legacy.write_text(json.dumps(original))
         with self.assertLogs(gw.LOGGER, level="INFO") as logs:
             gw._data_dir()
         dest = self.data_dir / "state.json"
-        self.assertEqual(dest.read_text(), '{"saved": true}')
+        self.assertTrue(json.loads(dest.read_text())["saved"])
+        self.assertEqual(json.loads(dest.read_text())["problems"], {"src1": "Guide: HTTP 401"})
+        self.assertNotIn("FakeCredential", dest.read_text())
         self.assertIn("state.json", logs.output[0])
-        self.assertEqual(legacy.read_text(), '{"saved": true}')
+        self.assertEqual(json.loads(legacy.read_text()), original)
         dest.unlink()
         gw._data_dir()
         self.assertFalse(dest.exists())
@@ -214,7 +232,16 @@ class GuideWatchdogRefresh(unittest.TestCase):
         self.enterContext(mock.patch.object(gw, "_now", side_effect=lambda: self.now))
         self.accounts = []
         self.account = self.add_account(1)
-        stub_m3u(self, self.accounts)
+        self.m3u_model = stub_m3u(self, self.accounts)
+        self.events = []
+        self.event_id = 0
+        self.core_models = types.ModuleType("core.models")
+        self.core_models.SystemEvent = types.SimpleNamespace(objects=self)
+        django_models = types.ModuleType("django.db.models")
+        django_models.Count = django_models.Max = lambda field: field
+        self.enterContext(mock.patch.dict(sys.modules, {
+            "core.models": self.core_models, "django.db.models": django_models,
+        }))
         self.collect_epg = gw._collect
         self.epg = self.enterContext(mock.patch.object(gw, "_collect", side_effect=self.snapshot))
         self.notify = gw._notify
@@ -239,40 +266,65 @@ class GuideWatchdogRefresh(unittest.TestCase):
     def run_action(self, action, params=None):
         return self.plugin.run(action, params or {}, {"settings": self.settings, "data_dir": self.data_dir})
 
-    def event(self, event="m3u_error", name="Playlist 1", message="connection refused"):
-        return self.run_action("on_m3u_event", {"event": event, "payload": {"account_name": name, "message": message}})
+    def refresh_event(self, name="Playlist 1"):
+        return self.run_action("on_m3u_event", {"event": "m3u_refresh", "payload": {"account_name": name}})
+
+    def create(self, *, event_type, details, **fields):
+        self.event_id += 1
+        self.events.append((self.event_id, self.now, event_type, details))
+
+    def filter(self, *, event_type, details__account_name, timestamp__gt, timestamp__lte, pk__gt):
+        ids = [pk for pk, stamp, kind, details in self.events
+               if pk > pk__gt and timestamp__gt < stamp <= timestamp__lte
+               and kind == event_type and details.get("account_name") == details__account_name]
+        return types.SimpleNamespace(aggregate=lambda **fields: {"count": len(ids), "last_id": max(ids, default=None)})
+
+    def record_failure(self, message="connection refused"):
+        self.now += datetime.timedelta(seconds=1)
+        self.account.status = "error"
+        self.account.last_message = message
+        self.create(event_type="m3u_error", details={"account_name": self.account.name, "message": message})
+
+    def scheduled(self):
+        with mock.patch.object(gw, "_settings_from_db", return_value=(self.settings, True)):
+            return gw.scheduled_check()
 
     def state(self):
         return json.loads(self.state_path.read_text())
 
-    def test_checks_observe_and_only_confirmed_events_count(self):
+    def test_checks_count_each_recorded_failure_once(self):
         self.account.status = "error"
         self.assertEqual(self.run_action("check_now")["status"], "ok")
-        with mock.patch.object(gw, "_settings_from_db", return_value=(self.settings, True)):
-            self.assertIn("No problems", gw.scheduled_check())
+        self.assertIn("No problems", self.scheduled())
         self.sent.assert_not_called()
         for action in ("report", "status"):
             self.assertIn("observed error, not yet confirmed", self.run_action(action)["message"])
-        self.assertEqual(self.event()["status"], "ok")
+        self.record_failure()
+        self.assertIn("No problems", self.scheduled())
+        self.assertIn("No problems", self.scheduled())
         self.assertEqual(self.state()["m3u"]["m3u1"]["failures"], 1)
         self.sent.assert_not_called()
-        self.assertEqual(self.event()["status"], "warning")
+        self.events.clear()  # Core pruned the first, already counted event.
+        self.record_failure()
+        self.assertIn("refresh failed 2 times in a row", self.scheduled())
         self.sent.assert_called_once()
         self.assertIn("Playlist 1: refresh failed 2 times in a row (connection refused)", self.sent.call_args.args[2])
-        self.event()
+        self.record_failure()
         self.run_action("check_now")
         self.assertEqual(self.sent.call_count, 1)
+        self.now += datetime.timedelta(seconds=1)
         self.account.status = "success"
-        self.assertEqual(self.event("m3u_refresh")["status"], "ok")
+        self.account.updated_at = self.now
+        self.assertEqual(self.refresh_event()["status"], "ok")
         self.assertIn("cleared: Playlist 1", self.sent.call_args.args[2])
-        self.event()
+        self.assertEqual(self.refresh_event()["status"], "ok")
         self.assertEqual(self.state()["m3u"]["m3u1"]["failures"], 0)
         self.assertEqual(self.sent.call_count, 2)
 
     def test_success_timestamp_clears_even_if_refresh_event_is_lost(self):
-        self.account.status = "error"
-        self.event()
-        self.event()
+        self.record_failure()
+        self.record_failure()
+        self.scheduled()
         self.now += datetime.timedelta(minutes=5)
         self.account.status = "success"
         self.account.updated_at = self.now
@@ -283,13 +335,25 @@ class GuideWatchdogRefresh(unittest.TestCase):
         self.assertEqual(self.sent.call_count, 2)
         self.assertIn("cleared: Playlist 1", self.sent.call_args.args[2])
 
+    def test_success_between_checks_restarts_count_even_if_account_is_already_in_error(self):
+        self.record_failure()
+        self.record_failure()
+        self.scheduled()
+        self.now += datetime.timedelta(seconds=1)
+        self.account.updated_at = self.now
+        self.record_failure()
+        self.assertIn("No problems", self.scheduled())
+        self.assertEqual(self.state()["m3u"]["m3u1"]["failures"], 1)
+        self.assertEqual(self.sent.call_count, 2)
+        self.assertIn("cleared: Playlist 1", self.sent.call_args.args[2])
+
     def test_ineligible_and_unknown_accounts_are_ignored(self):
         self.add_account(2, locked=True, status="error")
         self.add_account(3, is_active=False, status="error")
         self.add_account(4, status="error")
         self.settings["ignore_m3u_accounts"] = " playlist 4 "
         for name in ("Playlist 2", "Playlist 3", "Playlist 4", "Missing"):
-            self.assertIn("ignored", self.event(name=name)["message"])
+            self.assertIn("ignored", self.refresh_event(name)["message"])
         self.epg.assert_not_called()
         self.assertFalse(self.state_path.exists())
         self.run_action("check_now")
@@ -315,10 +379,12 @@ class GuideWatchdogRefresh(unittest.TestCase):
     def test_deleted_disabled_ignored_and_m3u_off_remove_state_quietly(self):
         victims = [self.account, self.add_account(2), self.add_account(3), self.add_account(4)]
         self.settings["m3u_fail_count"] = 1
+        self.now += datetime.timedelta(seconds=1)
         for account in victims:
             account.status = "error"
-            self.event(name=account.name)
-        self.assertEqual(self.sent.call_count, 4)
+            self.create(event_type="m3u_error", details={"account_name": account.name})
+        self.scheduled()
+        self.sent.assert_called_once()
         self.accounts.remove(victims[0])
         victims[1].is_active = False
         self.settings["ignore_m3u_accounts"] = victims[2].name
@@ -329,7 +395,7 @@ class GuideWatchdogRefresh(unittest.TestCase):
         self.run_action("check_now")
         self.assertEqual(self.state()["m3u"], {})
         self.assertEqual(self.state()["problems"], {})
-        self.assertEqual(self.sent.call_count, 4)
+        self.sent.assert_called_once()
 
     def test_m3u_events_leave_epg_state_and_debounce_unchanged(self):
         self.run_action("check_now")
@@ -337,7 +403,7 @@ class GuideWatchdogRefresh(unittest.TestCase):
         self.run_action("check_now")
         before = self.state()
         self.account.status = "error"
-        self.event()
+        self.refresh_event()
         after = self.state()
         for key in ("last", "last_trigger", "coverage_baseline", "coverage_low", "problems"):
             self.assertEqual(before[key], after[key])
@@ -348,7 +414,9 @@ class GuideWatchdogRefresh(unittest.TestCase):
         self.assertIn("Guide coverage fell", self.sent.call_args.args[2])
         coverage_problem = self.state()["problems"]["coverage"]
         self.cov = 80
-        self.event()
+        self.record_failure()
+        self.record_failure()
+        self.refresh_event()
         self.assertEqual(self.state()["problems"]["coverage"], coverage_problem)
         self.assertIn("Still open:", self.sent.call_args.args[2])
 
@@ -357,7 +425,7 @@ class GuideWatchdogRefresh(unittest.TestCase):
         self.assertEqual(self.state()["last_trigger"], "epg event Guide")
 
     def test_two_writers_serialize_and_delivery_runs_after_save(self):
-        self.account.status = "error"
+        self.record_failure()
         first_at_save = threading.Event()
         second_at_lock = threading.Event()
         release_first = threading.Event()
@@ -387,9 +455,10 @@ class GuideWatchdogRefresh(unittest.TestCase):
               mock.patch.object(gw.fcntl, "flock", side_effect=observe_lock),
               ThreadPoolExecutor(max_workers=2) as workers):
             try:
-                first = workers.submit(self.event)
+                first = workers.submit(self.refresh_event)
                 self.assertTrue(first_at_save.wait(5))
-                second = workers.submit(self.event)
+                self.record_failure()
+                second = workers.submit(self.refresh_event)
                 self.assertTrue(second_at_lock.wait(5))
                 self.assertFalse(second.done())
                 self.assertFalse(self.state_path.exists())
@@ -442,9 +511,10 @@ class GuideWatchdogRefresh(unittest.TestCase):
         with mock.patch.object(gw, "_collect", wraps=self.collect_epg):
             self.assertEqual(self.run_action("check_now")["status"], "warning")
             self.sent.assert_not_called()
-            self.account.status = "error"
-            self.event(message=f'{{"credential":"{secret}"}}')
-            self.assertEqual(self.event(message=f"<html>Invalid response: {secret}</html>")["status"], "warning")
+            self.record_failure(f'{{"credential":"{secret}"}}')
+            self.refresh_event()
+            self.record_failure(f"<html>Invalid response: {secret}</html>")
+            self.assertEqual(self.refresh_event()["status"], "warning")
             text = self.sent.call_args.args[2]
             self.assertIn("Playlist 1: refresh failed 2 times in a row (invalid response)", text)
             self.assertIn("Still open:\n• Guide: HTTP 403", text)
@@ -479,12 +549,13 @@ class GuideWatchdogRefresh(unittest.TestCase):
         self.assertNotIn("FakeCredential", self.state_path.read_text())
 
     def test_real_problem_alert_reaches_all_configured_urls(self):
-        self.account.status = "error"
         self.settings["notify_urls"] = "jsons://example.com/first jsons://example.net/second"
         with mock.patch.object(gw, "_notify", wraps=self.notify), mock.patch.object(gw, "urlopen") as http:
-            self.event()
+            self.record_failure()
+            self.scheduled()
             http.assert_not_called()
-            self.event()
+            self.record_failure()
+            self.scheduled()
             requests = [call.args[0] for call in http.call_args_list]
             self.assertEqual([request.full_url for request in requests],
                              ["https://example.com/first", "https://example.net/second"])
@@ -514,6 +585,162 @@ class GuideWatchdogRefresh(unittest.TestCase):
         django_models.Count = django_models.Max = mock.Mock()
         self.enterContext(mock.patch.dict(sys.modules, {mod.__name__: mod for mod in (channels, epg, django_models)}))
         return sources[1:]
+
+    @unittest.skipUnless(DISPATCHARR_SOURCE, "set DISPATCHARR_SOURCE and install Celery 5.7.0 for the core replay")
+    def test_dispatcharr_broker_replay(self):
+        root = pathlib.Path(DISPATCHARR_SOURCE)
+
+        # Keep the real core producers, registry matching, dispatcher and Celery
+        # task. Supply stand-ins for the surrounding Django and Redis services.
+        def source(path):
+            return ast.parse((root / path).read_text(), filename=str(root / path))
+
+        def load_functions(path, names, namespace):
+            definitions = [node for node in ast.walk(source(path))
+                           if isinstance(node, ast.FunctionDef) and node.name in names]
+            self.assertEqual({node.name for node in definitions}, set(names))
+            exec(compile(ast.Module(body=definitions, type_ignores=[]), str(root / path), "exec"), namespace)
+
+        def module(name, **values):
+            mod = types.ModuleType(name)
+            mod.__package__ = name.rpartition(".")[0]
+            vars(mod).update(values)
+            self.enterContext(mock.patch.dict(sys.modules, {name: mod}))
+            return mod
+
+        self.enterContext(Celery("guide-watchdog-replay", broker="memory://"))
+        published = self.enterContext(mock.patch.object(MemoryChannel, "_put"))
+        module("django.db", close_old_connections=lambda: None)
+        module("apps.channels.models", Channel=None, Stream=None)
+        self.core_models.StreamProfile = None
+        self.core_models.CoreSettings = types.SimpleNamespace(get_system_settings=lambda: {})
+        self.core_models.SystemEvent.objects = types.SimpleNamespace(
+            create=self.create, filter=self.filter, count=lambda: len(self.events),
+        )
+        core = module("core.utils", logger=logging.getLogger("core.utils"),
+                      RedisClient=None, _should_use_sync_websocket_send=lambda: True,
+                      _is_gevent_monkey_patched=lambda: False)
+        load_functions("core/utils.py",
+                       ("log_system_event", "_dispatch_system_event_integrations", "dispatch_event_system"), vars(core))
+        history = module("apps.plugins.task_history", time=time, _client=lambda: None)
+        load_functions("apps/plugins/task_history.py", ("record_task_started", "_write", "_now_ms"), vars(history))
+
+        registry = types.SimpleNamespace(
+            _lock=threading.Lock(), _registry={gw.PLUGIN_KEY: self.plugin},
+            discover_plugins=lambda **kwargs: None, get_plugin=lambda key: self.plugin,
+        )
+        loader = module("apps.plugins.loader", PluginManager=types.SimpleNamespace(get=lambda: registry))
+        load_functions("apps/plugins/loader.py", ("iter_actions_for_event",), vars(loader))
+        registry.iter_actions_for_event = types.MethodType(loader.iter_actions_for_event, registry)
+        class EmptyQuery(list):
+            def select_related(self, *args):
+                return self
+
+            def count(self):
+                return len(self)
+
+        connect = module(
+            "apps.connect.utils", logger=logging.getLogger("apps.connect.utils"), PluginManager=loader.PluginManager,
+            SUPPORTED_EVENTS={"m3u_error", "epg_error", "m3u_refresh", "epg_refresh"},
+            EventSubscription=types.SimpleNamespace(objects=types.SimpleNamespace(filter=lambda **kwargs: EmptyQuery())),
+        )
+        load_functions("apps/connect/utils.py", ("trigger_event",), vars(connect))
+        config_query = types.SimpleNamespace(values_list=lambda *args, **kwargs: [gw.PLUGIN_KEY])
+        module("apps.plugins.models", PluginConfig=types.SimpleNamespace(
+            objects=types.SimpleNamespace(filter=lambda **kwargs: config_query),
+        ))
+        tasks_spec = importlib.util.spec_from_file_location("apps.plugins.tasks", root / "apps/plugins/tasks.py")
+        tasks = module(tasks_spec.name)
+        tasks_spec.loader.exec_module(tasks)
+
+        def update_account(**values):
+            vars(self.account).update(values)
+
+        producers = {"_release_task_db_connection": lambda: None, "log_system_event": core.log_system_event,
+                     "send_m3u_update": lambda *args, **kwargs: None, "send_epg_update": lambda *args, **kwargs: None,
+                     "logger": logging.getLogger("dispatcharr.replay"), "M3UAccount": self.m3u_model}
+        filter_m3u = self.m3u_model.objects.filter.side_effect
+        self.m3u_model.objects.filter.side_effect = (
+            lambda **fields: types.SimpleNamespace(update=update_account) if "id" in fields else filter_m3u(**fields)
+        )
+        load_functions("apps/m3u/tasks.py", ("_set_m3u_account_status",), producers)
+        load_functions("apps/epg/tasks.py", ("_set_epg_source_status",), producers)
+
+        def emit_success(path, event, **values):
+            calls = [node for node in ast.walk(source(path)) if isinstance(node, ast.Call)
+                     and isinstance(node.func, ast.Name) and node.func.id == "log_system_event"
+                     and any(kw.arg == "event_type" and isinstance(kw.value, ast.Constant)
+                             and kw.value.value == event for kw in node.keywords)]
+            for call in calls:
+                eval(compile(ast.Expression(call), str(root / path), "eval"),
+                     {"log_system_event": core.log_system_event, **values})
+            return len(calls)
+
+        def emit_m3u_success():
+            self.assertEqual(emit_success("apps/m3u/tasks.py", "m3u_refresh", account=self.account, elapsed_time=1,
+                                          streams_created=1, streams_updated=0, streams_stale=0, streams_deleted=0,
+                                          streams_processed=1), 1)
+
+        def task_args(index):
+            queue, message = published.call_args_list[index].args
+            self.assertEqual(queue, "plugins")
+            body = base64.b64decode(message["body"]).decode()
+            for credential in ("FakeReplayUser", "FakeReplayPassword", "player_api.php"):
+                self.assertFalse(credential in body, "Raw XC error in task body")
+                self.assertFalse(credential in message["headers"]["argsrepr"], "Raw XC error in argsrepr")
+                self.assertFalse(credential in message["headers"]["kwargsrepr"], "Raw XC error in kwargsrepr")
+            return json.loads(body)[0]
+
+        error = ("401 Client Error: Unauthorized for url: https://example.invalid/player_api.php"
+                 "?username=FakeReplayUser&password=FakeReplayPassword")
+        emit_m3u_success()
+        for failures in (1, 2):
+            self.now += datetime.timedelta(seconds=1)
+            producers["_set_m3u_account_status"](1, "error", error, account_name=self.account.name, notify_error=True)
+            for index in range(published.call_count):
+                task_args(index)
+            self.assertEqual(published.call_count, 1)
+            self.scheduled()
+            self.assertEqual(self.state()["m3u"]["m3u1"]["failures"], failures)
+            self.assertEqual(self.sent.call_count, failures - 1)
+        self.assertIn("refresh failed 2 times in a row (HTTP 401)", self.sent.call_args.args[2])
+        _, action, params = task_args(0)
+        self.assertEqual(self.run_action(action, params)["status"], "warning")
+        self.sent.assert_called_once()
+
+        self.now += datetime.timedelta(seconds=1)
+        self.account.status = "success"
+        self.account.updated_at = self.now
+        emit_m3u_success()
+        _, action, params = task_args(1)
+        self.assertEqual(self.run_action(action, params)["status"], "ok")
+        self.assertEqual(self.run_action(action, params)["status"], "ok")
+        self.assertEqual(self.sent.call_count, 2)
+        self.assertIn("cleared: Playlist 1", self.sent.call_args.args[2])
+        self.assertNotIn("FakeReplayPassword", self.state_path.read_text())
+
+        producers["EPGSource"] = types.SimpleNamespace(objects=types.SimpleNamespace(
+            filter=lambda **kwargs: types.SimpleNamespace(update=lambda **fields: None),
+        ))
+        producers["_set_epg_source_status"](1, "error", error, source_name="Guide", notify_error=True)
+        for index in range(2, published.call_count):
+            task_args(index)
+        self.assertEqual(published.call_count, 2)
+        guide = types.SimpleNamespace(name="Guide", last_message=error)
+        self.assertEqual(emit_success("apps/epg/tasks.py", "epg_refresh", epg_source=guide, total_programs=2,
+                                      channels_with_programs=1, skipped_programs=0, total_epg_count=1, mapped_count=1), 1)
+        self.assertEqual(emit_success("apps/epg/sd_tasks.py", "epg_refresh", source=guide, total_programs=2,
+                                      mapped_tvg_ids=[1], skipped_unmapped=0), 3)
+        self.assertEqual(published.call_count, 6)
+        for index in range(2, 6):
+            self.assertEqual(task_args(index)[1:], ["on_epg_event", {
+                "event": "epg_refresh", "payload": {
+                    "source_name": "Guide", "programs": 2, "channels": 1, "skipped_programs": 0,
+                    **({"unmapped_channels": 0} if index == 2 else {}),
+                },
+            }])
+        subscribed = {event for action in self.plugin.actions for event in action.get("events", [])}
+        self.assertEqual(subscribed, {"epg_refresh", "m3u_refresh"})
 
 
 class NotifierTests(unittest.TestCase):

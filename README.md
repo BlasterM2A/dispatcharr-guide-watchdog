@@ -15,7 +15,7 @@ break, before viewers see "No information" everywhere.
 
 When a provider's XMLTV feed starts returning 403/404, stops updating, or gets shorter, Dispatcharr keeps the old
 listings until they run out and then quietly shows placeholders. Guide Watchdog checks EPG sources and M3U accounts
-on a schedule and after their refresh events. It sends one alert when a problem starts and one when it clears.
+on a schedule and after successful refresh events. It sends one alert when a problem starts and one when it clears.
 
 ## Features
 
@@ -41,9 +41,12 @@ dispatcharr-guide-watchdog/
   percentage points compared with its usual level. Coverage counts real sources only (not dummy EPGs), and a drop
   must be seen on two checks in a row before it alerts, so a refresh in progress does not trigger it.
 
-M3U checks cover active, unlocked accounts outside the ignore list. Only a Dispatcharr `m3u_error` event for an account
-still in error counts toward the consecutive failure threshold. **Report** and **Status** show an error seen before its
-event as “observed error, not yet confirmed.” A refresh event or a newer successful refresh resets the count.
+M3U checks cover active, unlocked accounts outside the ignore list. When an account is in error, Watchdog counts distinct
+failures from Dispatcharr’s existing system event history since the last successful refresh (or account creation).
+**Report** and **Status** show an error with no counted failures as “observed error, not yet confirmed.”
+The account’s successful refresh timestamp starts a new count. Failures that age out of Dispatcharr’s event history
+before a check can be missed. Watchdog observes EPG and M3U failures on scheduled or manual checks, or when a successful
+refresh triggers a check that covers the failing source or account.
 The stale check uses the time of the last successful refresh, or the account creation time before the first success.
 Removing, disabling or ignoring an account quietly drops its open problems.
 
@@ -110,8 +113,8 @@ the URL. The relay receives mail from `dispatcharr@localhost`.
 ## Actions
 
 **Check now**, **Report**, **Apply schedule**, **Send test alert**, and **Status** are available from Plugins.
-EPG refresh and error events trigger checks automatically. M3U refresh and error events check playlist health
-independently of the EPG coverage checks.
+Successful EPG refreshes trigger checks automatically. Successful M3U refreshes check playlist health independently
+of the EPG coverage checks.
 
 ## Storage
 
@@ -128,6 +131,9 @@ The next check saves the sanitized snapshot.
 python3 -m unittest discover -s tests   # no Django, Redis or Celery needed
 python3 build.py                        # dist/guide_watchdog-<version>.zip
 ```
+
+To replay the task publication path, install Celery 5.7.0 in a local test environment and run
+`DISPATCHARR_SOURCE=/path/to/dispatcharr-v0.34.1 python3 -m unittest discover -s tests`.
 
 ## License
 
