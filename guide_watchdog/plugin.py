@@ -649,7 +649,11 @@ def _coverage_text(snap, settings):
 
 
 def _do_check(settings, trigger, event_account=None, refresh_only=False, data_dir=None):
-    _ensure_schedule()
+    try:
+        _ensure_schedule()
+    except Exception:
+        # Best effort: a scheduler DB error must not stop the health check itself.
+        LOGGER.exception("could not create the refresh health schedule")
     data_dir = data_dir or _data_dir()
     os.makedirs(data_dir, exist_ok=True)
     state_path = os.path.join(data_dir, "state.json")

@@ -627,6 +627,21 @@ class GuideWatchdogRefresh(unittest.TestCase):
                 self.sent.assert_not_called()
                 self.assertEqual(self.state()["problems"], {"src1": "Guide: HTTP 403"})
 
+    def test_schedule_setup_failure_does_not_stop_checks(self):
+        working_filter = self.schedule_tasks.filter.side_effect
+        self.schedule_tasks.filter.side_effect = RuntimeError("scheduler table unavailable")
+        self.record_failure()
+        with self.assertLogs("plugins.guide_watchdog", "ERROR"):
+            self.scheduled()
+        self.now += datetime.timedelta(minutes=10)
+        with self.assertLogs("plugins.guide_watchdog", "ERROR"):
+            self.run_action("check_now")
+        self.sent.assert_called_once()
+        self.assertIn("Playlist 1: refresh failing for 10 min", self.sent.call_args.args[2])
+        self.schedule_tasks.filter.side_effect = working_filter
+        self.scheduled()
+        self.assertIn("Guide Watchdog refresh health", self.schedules)
+
     def test_disabled_plugin_does_not_create_schedules(self):
         self.config.enabled = False
         self.assertEqual(gw.scheduled_check(), "disabled")
