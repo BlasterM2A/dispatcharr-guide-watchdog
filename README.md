@@ -124,8 +124,11 @@ of the EPG coverage checks.
 
 Guide coverage and alert state live in Dispatcharr's plugin data directory. The default paths are
 `/data/plugins/_data/guide-watchdog/` for a registry install or `/data/plugins/_data/guide_watchdog/` for a ZIP import.
-On first use of an empty state directory, the plugin copies saved state once from
-`/data/plugin_data/guide_watchdog/` if present.
+
+Starting in 1.3.0, state lives only in Dispatcharr's plugin data folder. To keep state from an earlier
+version, disable the plugin and copy the contents of `/data/plugin_data/guide_watchdog/` into the matching directory above.
+Without the manual copy, the plugin starts fresh. After installing and enabling the plugin, restart the
+Dispatcharr container so the Celery worker registers plugin tasks.
 On upgrade from 1.2.2, the plugin keeps open problem IDs and rebuilds their text from safe fields when loading state.
 The next check saves the sanitized snapshot.
 

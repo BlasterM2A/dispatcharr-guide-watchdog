@@ -17,7 +17,6 @@ import json
 import logging
 import os
 import re
-import shutil
 
 from celery import shared_task
 
@@ -246,8 +245,6 @@ PLUGIN_KEY = "guide_watchdog"
 TASK_NAME = "guide_watchdog.scheduled_check"
 REFRESH_TASK_NAME = "guide_watchdog.scheduled_refresh_check"
 REFRESH_CHECK_SECONDS = 30
-LEGACY_DATA_DIR = os.path.join("/data/plugin_data", PLUGIN_KEY)
-_context_data_dir = None
 LOGGER = logging.getLogger("plugins.guide_watchdog")
 # 2 = coverage over channels on a real (non-dummy, non-ignored) source; 1.0.0 divided by all visible channels.
 COVERAGE_BASIS = 2
@@ -306,77 +303,24 @@ def _now():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
-def _migrate_state(data_dir, settings):
-    pending = os.path.join(data_dir, ".legacy-migration")
-    complete = os.path.join(data_dir, ".legacy-migrated")
-    if os.path.exists(complete):
-        return
-
-    os.makedirs(data_dir, exist_ok=True)
-    # Actions and scheduled checks may start in different processes.
-    # A lock file opened with the plugin-local open keeps the migration inside plugin storage.
-    lock = open(os.path.join(data_dir, ".migration.lock"), "a", encoding="utf-8")
+def _data_dir():
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if os.path.exists(complete):
-            return
-        interrupted = os.path.exists(pending)
-        if not interrupted and any(name.endswith(".json") for name in os.listdir(data_dir)):
-            return
-        try:
-            names = sorted(name for name in os.listdir(LEGACY_DATA_DIR) if name.endswith(".json"))
-        except FileNotFoundError:
-            if interrupted:
-                raise
-            return
-        if not names:
-            return
-        if not interrupted:
-            with open(pending, "x", encoding="utf-8"):
-                pass
-        # Resume interrupted copies without replacing anything already published.
-        tmp = pending + ".tmp"
-        for name in names:
-            dest = os.path.join(data_dir, name)
-            if os.path.exists(dest):
-                continue
-            source = os.path.join(LEGACY_DATA_DIR, name)
-            if name == "state.json":
-                _save_json(dest, _load_state(source, settings))
-            else:
-                with open(source, "rb") as src, open(tmp, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                os.replace(tmp, dest)
-            LOGGER.info("Migrated legacy plugin state: %s", dest)
-        os.replace(pending, complete)
-    finally:
-        lock.close()
+        from apps.plugins.loader import PluginManager
+        plugin = PluginManager.get().get_plugin(PLUGIN_KEY)
+    except Exception:
+        LOGGER.debug("Could not look up Dispatcharr plugin storage", exc_info=True)
+    else:
+        if plugin and plugin.data_dir:
+            return plugin.data_dir
 
-
-def _data_dir(settings=None):
-    data_dir = _context_data_dir
-    if not data_dir:
-        try:
-            from apps.plugins.loader import PluginManager
-            plugin = PluginManager.get().get_plugin(PLUGIN_KEY)
-            data_dir = plugin.data_dir if plugin else None
-        except Exception:
-            LOGGER.warning("Could not look up Dispatcharr plugin storage", exc_info=True)
-        if not data_dir:
-            # Managed installs keep the registry slug in the config even before discovery.
-            storage_key = PLUGIN_KEY
-            try:
-                from apps.plugins.models import PluginConfig
-                cfg = PluginConfig.objects.filter(key=PLUGIN_KEY).first()
-                if cfg and cfg.slug not in ("", ".", "..") and os.path.basename(cfg.slug) == cfg.slug:
-                    storage_key = cfg.slug
-            except Exception:
-                LOGGER.debug("Could not load plugin storage slug", exc_info=True)
-            plugins_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            data_dir = os.path.join(plugins_dir, "_data", storage_key)
-            LOGGER.warning("Using fallback plugin storage: %s", data_dir)
-    _migrate_state(data_dir, settings or {})
-    return data_dir
+    # Before discovery, use the same parent directory and storage slug as the loader.
+    from apps.plugins.models import PluginConfig
+    cfg = PluginConfig.objects.filter(key=PLUGIN_KEY).first()
+    slug = cfg.slug if cfg else None
+    if not isinstance(slug, str) or slug in ("", ".", "..") or os.path.basename(slug) != slug:
+        slug = PLUGIN_KEY
+    plugins_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(plugins_dir, "_data", slug)
 
 
 def _load_json(path, default):
@@ -706,8 +650,9 @@ def _coverage_text(snap, settings):
             f"in the next {settings.get('coverage_hours') or 24} h ({snap['coverage_pct']}%).")
 
 
-def _do_check(settings, trigger, event_account=None, refresh_only=False):
-    data_dir = _data_dir(settings)
+def _do_check(settings, trigger, event_account=None, refresh_only=False, data_dir=None):
+    data_dir = data_dir or _data_dir()
+    os.makedirs(data_dir, exist_ok=True)
     state_path = os.path.join(data_dir, "state.json")
     with open(os.path.join(data_dir, ".state.lock"), "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -757,8 +702,8 @@ def _m3u_status(state):
     return "\nM3U refresh health:\n" + "\n".join(rows) if rows else ""
 
 
-def _report(settings):
-    st = _load_state(os.path.join(_data_dir(settings), "state.json"), settings)
+def _report(settings, data_dir=None):
+    st = _load_state(os.path.join(data_dir or _data_dir(), "state.json"), settings)
     snap = st.get("last")
     m3u = _m3u_status(st)
     problems = "\n".join(f"• {text}" for text in st["problems"].values())
@@ -824,26 +769,25 @@ class Plugin:
     actions = ACTIONS
 
     def run(self, action, params, context):
-        global _context_data_dir
-        _context_data_dir = context.get("data_dir") or _context_data_dir
+        data_dir = context.get("data_dir")
         settings = context.get("settings", {})
         if action == "check_now":
-            return _do_check(settings, "manual")
+            return _do_check(settings, "manual", data_dir=data_dir)
         if action == "on_epg_event":
             payload = params.get("payload") or params
-            return _do_check(settings, f"epg event {payload.get('source_name', '')}".strip())
+            return _do_check(settings, f"epg event {payload.get('source_name', '')}".strip(), data_dir=data_dir)
         if action == "on_m3u_event":
             event = params.get("event")
             payload = params.get("payload") or {}
             if event != "m3u_refresh" or not payload.get("account_name"):
                 return {"status": "ok", "message": "M3U event ignored."}
-            return _do_check(settings, event, event_account=payload["account_name"])
+            return _do_check(settings, event, event_account=payload["account_name"], data_dir=data_dir)
         if action == "report":
-            return _report(settings)
+            return _report(settings, data_dir)
         if action == "apply_schedule":
             return {"status": "ok", "message": _ensure_schedule(settings)}
         if action == "status":
-            st = _load_state(os.path.join(_data_dir(settings), "state.json"), settings)
+            st = _load_state(os.path.join(data_dir or _data_dir(), "state.json"), settings)
             try:
                 from django_celery_beat.models import PeriodicTask
                 def schedule_status(task_name):

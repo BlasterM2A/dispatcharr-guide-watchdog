@@ -103,8 +103,7 @@ class GuideWatchdogDebounce(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.state_path = pathlib.Path(tmp) / "state.json"
-        self.enterContext(mock.patch.object(gw, "_context_data_dir", tmp))
-        self.enterContext(mock.patch.object(gw, "LEGACY_DATA_DIR", pathlib.Path(tmp) / "missing"))
+        self.enterContext(mock.patch.object(gw, "_data_dir", return_value=tmp))
         stub_m3u(self, [])
         self.sent = []
         self.enterContext(mock.patch.object(gw, "_notify", side_effect=lambda settings, subject, text: self.sent.append(subject) or []))
@@ -140,25 +139,19 @@ class GuideWatchdogDebounce(unittest.TestCase):
 class PluginStorage(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.legacy = self.root / "legacy"
         self.data_dir = self.root / "plugin-data"
-        self.enterContext(mock.patch.object(gw, "LEGACY_DATA_DIR", self.legacy))
-        self.enterContext(mock.patch.object(gw, "_context_data_dir", str(self.data_dir)))
         stub_m3u(self, [])
 
-    def test_run_uses_and_records_context_data_dir(self):
-        gw._context_data_dir = str(self.root / "other")
+    def test_action_reads_context_data_dir(self):
         self.data_dir.mkdir()
         (self.data_dir / "state.json").write_text(
             '{"last": {"checked": "2026-11-21T12:00:00", "sources": [], "coverage_pct": 80, "covered": 8}}')
         result = gw.Plugin().run("report", {}, {"data_dir": str(self.data_dir)})
         self.assertIn("Checked 2026-11-21T12:00", result["message"])
-        self.assertEqual(gw._data_dir(), str(self.data_dir))
         self.assertEqual(gw.Plugin.version, "1.3.0")
         self.assertNotIn("filesystem_write", gw.Plugin.capabilities)
 
     def test_scheduled_path_uses_plugin_manager(self):
-        gw._context_data_dir = None
         loader = types.ModuleType("apps.plugins.loader")
         loader.PluginManager = mock.Mock()
         manager = loader.PluginManager.get.return_value
@@ -168,12 +161,16 @@ class PluginStorage(unittest.TestCase):
             snapshot = {"checked": "2026-11-21T12:00:00+00:00", "sources": [],
                         "coverage_pct": 100, "covered": 1, "channels_with_epg": 1}
             with mock.patch.object(gw, "_collect", return_value=snapshot):
+                context = {"data_dir": self.data_dir}
+                self.assertIn("No EPG check", gw.Plugin().run("report", {}, context)["message"])
+                self.assertIn("No problems", gw.Plugin().run("check_now", {}, context)["message"])
+                self.assertTrue((self.data_dir / ".state.lock").is_file())
                 self.assertIn("No problems", gw.scheduled_check())
+        self.assertEqual(json.loads((self.data_dir / "state.json").read_text())["last_trigger"], "schedule")
         manager.get_plugin.assert_called_once_with(gw.PLUGIN_KEY)
         self.assertTrue((self.data_dir / "state.json").is_file())
 
     def test_fallback_uses_plugin_key_or_managed_slug(self):
-        gw._context_data_dir = None
         loader = types.ModuleType("apps.plugins.loader")
         loader.PluginManager = mock.Mock()
         loader.PluginManager.get.side_effect = RuntimeError("registry unavailable")
@@ -182,54 +179,17 @@ class PluginStorage(unittest.TestCase):
         first = models.PluginConfig.objects.filter.return_value.first
         first.side_effect = [None, types.SimpleNamespace(slug="guide-watchdog")]
         with mock.patch.dict(sys.modules, {"apps.plugins.loader": loader, "apps.plugins.models": models}), \
-             mock.patch.object(gw, "__file__", str(self.root / gw.PLUGIN_KEY / "plugin.py")), \
-             self.assertLogs(gw.LOGGER, level="WARNING") as logs:
+             mock.patch.object(gw, "__file__", str(self.root / gw.PLUGIN_KEY / "plugin.py")):
             self.assertEqual(gw._data_dir(), str(self.root / "_data" / gw.PLUGIN_KEY))
             self.assertEqual(gw._data_dir(), str(self.root / "_data" / "guide-watchdog"))
-        self.assertIn("Using fallback plugin storage", "\n".join(logs.output))
 
-    def test_migration_copies_once_and_leaves_legacy_state(self):
-        self.legacy.mkdir()
-        legacy = self.legacy / "state.json"
-        original = {"saved": True, "last": {"checked": "2026-11-03T10:00:00+00:00", "sources": [{
-            "id": 1, "name": "Guide", "status": "error", "active": True, "ignored": False,
-            "message": "HTTP 401: https://example.com/?password=FakeCredential",
-        }]}, "problems": {"src1": "FakeCredential"}}
-        legacy.write_text(json.dumps(original))
-        with self.assertLogs(gw.LOGGER, level="INFO") as logs:
-            gw._data_dir()
-        dest = self.data_dir / "state.json"
-        self.assertTrue(json.loads(dest.read_text())["saved"])
-        self.assertEqual(json.loads(dest.read_text())["problems"], {"src1": "Guide: HTTP 401"})
-        self.assertNotIn("FakeCredential", dest.read_text())
-        self.assertIn("state.json", logs.output[0])
-        self.assertEqual(json.loads(legacy.read_text()), original)
-        dest.unlink()
-        gw._data_dir()
-        self.assertFalse(dest.exists())
-
-    def test_migration_skips_existing_state(self):
-        self.legacy.mkdir()
-        (self.legacy / "state.json").write_text('{"legacy": true}')
-        self.data_dir.mkdir()
-        dest = self.data_dir / "state.json"
-        dest.write_text('{"current": true}')
-
-        gw._data_dir()
-
-        self.assertEqual(dest.read_text(), '{"current": true}')
-
-    def test_missing_legacy_directory_is_ok(self):
-        self.assertEqual(gw._data_dir(), str(self.data_dir))
-        self.assertEqual([p for p in self.data_dir.iterdir() if p.name != ".migration.lock"], [])
 
 
 class GuideWatchdogRefresh(unittest.TestCase):
     def setUp(self):
         self.data_dir = self.enterContext(tempfile.TemporaryDirectory())
         self.state_path = pathlib.Path(self.data_dir) / "state.json"
-        self.enterContext(mock.patch.object(gw, "_context_data_dir", self.data_dir))
-        self.enterContext(mock.patch.object(gw, "LEGACY_DATA_DIR", pathlib.Path(self.data_dir) / "missing"))
+        self.enterContext(mock.patch.object(gw, "_data_dir", return_value=self.data_dir))
         self.now = datetime.datetime(2026, 11, 3, 10, tzinfo=datetime.timezone.utc)
         self.enterContext(mock.patch.object(gw, "_now", side_effect=lambda: self.now))
         self.accounts = []
