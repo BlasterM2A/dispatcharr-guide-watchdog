@@ -277,8 +277,8 @@ FIELDS = [
     {"id": "ignore_sources", "label": "Ignore sources (comma-separated names)", "type": "string", "default": "",
      "help_text": "Sources you have switched off on purpose and do not want reported."},
     {"id": "m3u_enabled", "label": "Watch M3U refreshes", "type": "boolean", "default": True},
-    {"id": "m3u_fail_count", "label": "Alert after M3U error checks", "type": "number", "default": 2,
-     "help_text": "Checks at least 30 seconds apart that see an error without a successful refresh between them."},
+    {"id": "m3u_error_minutes", "label": "Alert after M3U error (minutes)", "type": "number", "default": 10,
+     "help_text": "Minutes since the first check saw the error. Minimum 1. Retries in progress keep the timer running."},
     {"id": "m3u_stale_hours", "label": "M3U stale after (hours)", "type": "number", "default": 0,
      "help_text": "0 = twice each account's refresh interval. Accounts with interval 0 skip the automatic stale check."},
     {"id": "ignore_m3u_accounts", "label": "Ignore M3U accounts (comma-separated names)", "type": "string", "default": ""},
@@ -288,7 +288,7 @@ ACTIONS = [
     {"id": "check_now", "label": "Check now", "description": "Check EPG sources, guide coverage and M3U refresh health now.",
      "button_label": "Check", "button_color": "blue"},
     {"id": "report", "label": "Report", "description": "EPG source status, guide coverage and M3U refresh health.", "button_label": "Show"},
-    {"id": "apply_schedule", "label": "Apply schedule", "description": "Set up the guide and refresh health checks. Run after install, upgrade or an interval change.",
+    {"id": "apply_schedule", "label": "Apply schedule", "description": "Set up both schedules on a fresh install or apply a new guide check interval.",
      "button_label": "Apply"},
     {"id": "test_alert", "label": "Send test alert", "description": "Send a test message to all configured destinations.", "button_label": "Test"},
     {"id": "status", "label": "Status", "description": "Last check, open problems and schedule.", "button_label": "Status"},
@@ -601,7 +601,8 @@ def _check_m3u(settings, state, prev, event_account):
     if event_account is not None and not any(account.name == event_account for account in accounts):
         return None
 
-    threshold = max(1, int(settings.get("m3u_fail_count") or 2))
+    error_minutes = settings.get("m3u_error_minutes")
+    threshold = 10 if error_minutes in (None, "") else max(1, float(error_minutes))
     stale_hours = float(settings.get("m3u_stale_hours") or 0)
     previous = state.get("m3u", {})
     observations, probs = {}, {}
@@ -610,26 +611,23 @@ def _check_m3u(settings, state, prev, event_account):
         old = previous.get(key, {})
         updated = account.updated_at.isoformat() if account.updated_at else None
         since = account.updated_at or account.created_at
-        count, observed, reason = 0, None, None
+        error_since, reason = None, None
         if account.status in ("error", "fetching", "parsing") and old.get("updated") == updated:
-            count, observed, reason = old.get("failures", 0), old.get("error_checked"), old.get("reason")
+            error_since = old.get("error_since", old.get("error_checked"))
+            reason = old.get("reason")
         if account.status == "error":
+            error_since = error_since or now.isoformat()
             reason = _refresh_reason(account.last_message)
-            # A success hook can arrive while a later attempt is in error. It
-            # can reconcile recovery from current rows but cannot count an error.
-            if event_account is None and (not observed or
-                    (now - datetime.datetime.fromisoformat(observed)).total_seconds() >= REFRESH_CHECK_SECONDS):
-                # Preserve previously confirmed failures when upgrading from event counting.
-                count = count + 1 if observed else max(1, count)
-                observed = now.isoformat()
 
         observations[key] = {
-            "name": account.name, "status": account.status, "failures": count,
-            "error_checked": observed, "reason": reason, "updated": updated,
+            "name": account.name, "status": account.status, "error_since": error_since,
+            "reason": reason, "updated": updated,
         }
         issues = []
-        if count >= threshold:
-            issues.append(f"{account.name}: refresh error on {count} checks ({_reason_text(reason)})")
+        if error_since:
+            minutes = (now - datetime.datetime.fromisoformat(error_since)).total_seconds() / 60
+            if minutes >= threshold:
+                issues.append(f"{account.name}: refresh failing for {int(minutes)} min ({_reason_text(reason)})")
         limit = stale_hours or 2 * account.refresh_interval
         hours_since_success = (now - since).total_seconds() / 3600
         if limit > 0 and hours_since_success > limit:
@@ -651,6 +649,7 @@ def _coverage_text(snap, settings):
 
 
 def _do_check(settings, trigger, event_account=None, refresh_only=False, data_dir=None):
+    _ensure_schedule()
     data_dir = data_dir or _data_dir()
     os.makedirs(data_dir, exist_ok=True)
     state_path = os.path.join(data_dir, "state.json")
@@ -693,10 +692,9 @@ def _m3u_status(state):
     rows = []
     for account in state.get("m3u", {}).values():
         status = account["status"]
-        if account["failures"]:
-            status += f", error on {account['failures']} check(s)"
-        elif status == "error":
-            status = "observed error, not yet confirmed"
+        error_since = account.get("error_since", account.get("error_checked"))
+        if error_since:
+            status += f", refresh failing since {error_since[:16]} UTC"
         updated = str(account["updated"])[:16] if account["updated"] else "never"
         rows.append(f"• {account['name']}: {status}, last successful refresh {updated}")
     return "\nM3U refresh health:\n" + "\n".join(rows) if rows else ""
@@ -720,21 +718,39 @@ def _report(settings, data_dir=None):
             m3u + open_problems, "snapshot": snap}
 
 
-def _ensure_schedule(settings):
+def _ensure_schedule(settings=None):
     from django_celery_beat.models import IntervalSchedule, PeriodicTask
-    hours = max(1, int(float(settings.get("check_interval_hours") or 3)))
-    every, _ = IntervalSchedule.objects.get_or_create(every=hours, period=IntervalSchedule.HOURS)
-    # queue dvr: Dispatcharr 0.33's prefork default worker rejects plugin tasks as unregistered (upstream #1460);
-    # the thread-pool dvr worker has them.
-    PeriodicTask.objects.update_or_create(name="Guide Watchdog check",
-                                          defaults={"task": TASK_NAME, "interval": every, "crontab": None, "enabled": True, "queue": "dvr"})
-    refresh, _ = IntervalSchedule.objects.get_or_create(every=REFRESH_CHECK_SECONDS, period=IntervalSchedule.SECONDS)
-    PeriodicTask.objects.update_or_create(
-        name="Guide Watchdog refresh health",
-        defaults={"task": REFRESH_TASK_NAME, "interval": refresh, "crontab": None, "enabled": True,
-                  "queue": "dvr", "expire_seconds": REFRESH_CHECK_SECONDS},
-    )
-    return f"Guide checks every {hours} h. Refresh health checks every {REFRESH_CHECK_SECONDS} s."
+
+    name = "Guide Watchdog refresh health"
+    if settings is None and PeriodicTask.objects.filter(name=name).exists():
+        return
+
+    from apps.plugins.models import PluginConfig
+    from django.db import transaction
+
+    # Dispatcharr takes this same row lock when disabling the plugin.
+    # Serialize schedule writers and recheck after taking the lock.
+    with transaction.atomic():
+        cfg = PluginConfig.objects.select_for_update().filter(key=PLUGIN_KEY).first()
+        if not cfg or not cfg.enabled:
+            return
+        if settings is None and PeriodicTask.objects.filter(name=name).exists():
+            return
+        refresh, _ = IntervalSchedule.objects.get_or_create(every=REFRESH_CHECK_SECONDS, period=IntervalSchedule.SECONDS)
+        # The thread-pool DVR worker handles plugin tasks (upstream #1460).
+        defaults = {"task": REFRESH_TASK_NAME, "interval": refresh, "crontab": None, "enabled": True,
+                    "queue": "dvr", "expire_seconds": REFRESH_CHECK_SECONDS}
+        if settings is None:
+            PeriodicTask.objects.get_or_create(name=name, defaults=defaults)
+            return
+        PeriodicTask.objects.update_or_create(name=name, defaults=defaults)
+        hours = max(1, int(float(settings.get("check_interval_hours") or 3)))
+        every, _ = IntervalSchedule.objects.get_or_create(every=hours, period=IntervalSchedule.HOURS)
+        PeriodicTask.objects.update_or_create(
+            name="Guide Watchdog check",
+            defaults={"task": TASK_NAME, "interval": every, "crontab": None, "enabled": True, "queue": "dvr"},
+        )
+        return f"Guide checks every {hours} h. Refresh health checks every {REFRESH_CHECK_SECONDS} s."
 
 
 @shared_task(name=TASK_NAME)
@@ -785,7 +801,8 @@ class Plugin:
         if action == "report":
             return _report(settings, data_dir)
         if action == "apply_schedule":
-            return {"status": "ok", "message": _ensure_schedule(settings)}
+            message = _ensure_schedule(settings)
+            return {"status": "ok", "message": message} if message else {"status": "error", "message": "Plugin is disabled."}
         if action == "status":
             st = _load_state(os.path.join(data_dir or _data_dir(), "state.json"), settings)
             try:

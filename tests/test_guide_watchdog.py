@@ -17,6 +17,7 @@ import time
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from urllib.parse import parse_qs
 from unittest import mock
 
@@ -53,6 +54,30 @@ def stub_m3u(test, accounts):
     module.M3UAccount.objects.filter.side_effect = eligible
     test.enterContext(mock.patch.dict(sys.modules, {module.__name__: module}))
     return module.M3UAccount
+
+
+def stub_schedules(test):
+    rows = {}
+    config = types.SimpleNamespace(settings={}, enabled=True)
+    configs = mock.Mock()
+    configs.select_for_update.return_value = configs
+    configs.filter.return_value.first.return_value = config
+
+    tasks = mock.Mock()
+    tasks.filter.side_effect = lambda name: types.SimpleNamespace(exists=lambda: name in rows)
+    tasks.get_or_create.side_effect = lambda name, defaults: rows.setdefault(name, defaults)
+    tasks.update_or_create.side_effect = lambda name, defaults: rows.update({name: defaults})
+    intervals = types.SimpleNamespace(
+        HOURS="hours", SECONDS="seconds",
+        objects=types.SimpleNamespace(get_or_create=lambda **fields: (types.SimpleNamespace(**fields), True)),
+    )
+    test.enterContext(mock.patch.dict(sys.modules, {
+        "apps.plugins.models": types.SimpleNamespace(PluginConfig=types.SimpleNamespace(objects=configs)),
+        "django.db": types.SimpleNamespace(transaction=types.SimpleNamespace(atomic=nullcontext)),
+        "django_celery_beat.models": types.SimpleNamespace(
+            PeriodicTask=types.SimpleNamespace(objects=tasks), IntervalSchedule=intervals),
+    }))
+    return rows, config, tasks
 
 
 class GuideWatchdogProblems(unittest.TestCase):
@@ -104,6 +129,7 @@ class GuideWatchdogDebounce(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.state_path = pathlib.Path(tmp) / "state.json"
         self.enterContext(mock.patch.object(gw, "_data_dir", return_value=tmp))
+        stub_schedules(self)
         stub_m3u(self, [])
         self.sent = []
         self.enterContext(mock.patch.object(gw, "_notify", side_effect=lambda settings, subject, text: self.sent.append(subject) or []))
@@ -140,6 +166,7 @@ class PluginStorage(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.data_dir = self.root / "plugin-data"
+        stub_schedules(self)
         stub_m3u(self, [])
 
     def test_action_reads_context_data_dir(self):
@@ -206,6 +233,8 @@ class GuideWatchdogRefresh(unittest.TestCase):
         self.enterContext(mock.patch.object(gw, "_system_event"))
         self.cov = 80
         self.settings = {"server_label": "Example"}
+        self.schedules, self.config, self.schedule_tasks = stub_schedules(self)
+        self.config.settings = self.settings
         self.plugin = gw.Plugin()
 
     def add_account(self, account_id, **fields):
@@ -240,50 +269,96 @@ class GuideWatchdogRefresh(unittest.TestCase):
         with mock.patch.object(gw, "_settings_from_db", return_value=(self.settings, True)):
             return gw.scheduled_check()
 
-    def advance_poll_interval(self):
-        self.now += datetime.timedelta(seconds=gw.REFRESH_CHECK_SECONDS)
+    def poll(self):
+        return gw.scheduled_refresh_check()
 
     def state(self):
         return json.loads(self.state_path.read_text())
 
-    def test_checks_confirm_persistent_error_even_when_event_history_is_pruned(self):
-        self.account.status = "error"
-        self.assertEqual(self.refresh_event()["status"], "ok")
-        self.sent.assert_not_called()
+    def test_single_dead_url_failure_warns_at_ten_minutes_then_clears_once(self):
+        guide, = self.stub_epg_models("")
+        guide.status = "success"
+        self.account.updated_at = None
+        self.record_failure("HTTP 403: https://example.invalid/player_api.php?password=FakeCredential")
+        started = self.now
+        for minutes in (0, 5, 9):
+            self.now = started + datetime.timedelta(minutes=minutes)
+            self.poll()
+            self.sent.assert_not_called()
         for action in ("report", "status"):
-            self.assertIn("observed error, not yet confirmed", self.run_action(action)["message"])
-        self.record_failure()
-        for _ in range(102):
-            self.create(event_type="client_connect", details={})
-        self.events[:] = self.events[-100:]
-        self.assertTrue(all(kind != "m3u_error" for _, _, kind, _ in self.events))
-        self.assertEqual(self.run_action("check_now")["status"], "ok")
-        self.assertIn("No problems", self.scheduled())
-        self.assertEqual(self.state()["m3u"]["m3u1"]["failures"], 1)
-        self.sent.assert_not_called()
-        self.advance_poll_interval()
-        self.assertIn("refresh error on 2 checks", self.scheduled())
-        self.sent.assert_called_once()
-        self.assertIn("Playlist 1: refresh error on 2 checks (connection refused)", self.sent.call_args.args[2])
-        self.account.status = "fetching"
-        self.scheduled()
+            self.assertIn("refresh failing since 2026-11-03T10:00 UTC", self.run_action(action)["message"])
+        self.now = started + datetime.timedelta(minutes=10)
+        self.poll()
+        self.poll()
         self.assertEqual(self.sent.call_count, 1)
-        self.record_failure()
-        self.run_action("check_now")
+        self.assertIn("Playlist 1: refresh failing for 10 min (HTTP 403)", self.sent.call_args.args[2])
+        self.assertNotIn("FakeCredential", self.sent.call_args.args[2])
+        self.assertNotIn("FakeCredential", self.state_path.read_text())
+        self.now += datetime.timedelta(minutes=1)
+        self.poll()
         self.assertEqual(self.sent.call_count, 1)
         self.now += datetime.timedelta(seconds=1)
         self.account.status = "success"
         self.account.updated_at = self.now
-        self.assertEqual(self.refresh_event()["status"], "ok")
+        self.poll()
         self.assertIn("cleared: Playlist 1", self.sent.call_args.args[2])
         self.assertEqual(self.refresh_event()["status"], "ok")
-        self.assertEqual(self.state()["m3u"]["m3u1"]["failures"], 0)
+        self.assertIsNone(self.state()["m3u"]["m3u1"]["error_since"])
         self.assertEqual(self.sent.call_count, 2)
+
+    def test_retry_keeps_error_since_through_fetching_and_parsing(self):
+        self.record_failure()
+        self.scheduled()
+        started = self.now.isoformat()
+        self.now += datetime.timedelta(minutes=5)
+        for status in ("fetching", "parsing"):
+            self.account.status = status
+            self.scheduled()
+            self.assertEqual(self.state()["m3u"]["m3u1"]["error_since"], started)
+        self.record_failure()
+        self.assertIn("No problems", self.scheduled())
+        self.assertEqual(self.state()["m3u"]["m3u1"]["error_since"], started)
+        self.now += datetime.timedelta(minutes=5)
+        self.assertIn("refresh failing for 10 min", self.scheduled())
+        self.account.status = "fetching"
+        self.scheduled()
+        self.sent.assert_called_once()
+
+    def test_error_survives_event_history_pruning(self):
+        guide, = self.stub_epg_models("")
+        guide.status = "success"
+        self.record_failure()
+        self.poll()
+        self.events.clear()
+        self.now += datetime.timedelta(minutes=10)
+        self.poll()
+        self.sent.assert_called_once()
+        self.assertIn("refresh failing for 10 min", self.sent.call_args.args[2])
+
+    def test_previous_m3u_state_uses_error_checked_or_starts_fresh(self):
+        self.account.status = "error"
+        for error_checked in (None, (self.now - datetime.timedelta(minutes=10)).isoformat()):
+            with self.subTest(error_checked=error_checked):
+                self.state_path.write_text(json.dumps({
+                    "safe_alert_text": True, "problems": {},
+                    "m3u": {"m3u1": {"name": self.account.name, "status": "error",
+                                     "updated": self.account.updated_at.isoformat(), "reason": "unknown",
+                                     "failures": 2, "error_checked": error_checked}},
+                }))
+                self.assertIn("error", self.run_action("report")["message"])
+                self.sent.reset_mock()
+                result = self.run_action("check_now")
+                self.assertEqual(result["status"], "warning" if error_checked else "ok")
+                observation = self.state()["m3u"]["m3u1"]
+                self.assertEqual(observation["error_since"], error_checked or self.now.isoformat())
+                self.assertNotIn("failures", observation)
+                self.assertNotIn("error_checked", observation)
+                self.assertEqual(self.sent.call_count, int(bool(error_checked)))
 
     def test_success_timestamp_clears_even_if_refresh_event_is_lost(self):
         self.record_failure()
         self.scheduled()
-        self.advance_poll_interval()
+        self.now += datetime.timedelta(minutes=10)
         self.scheduled()
         self.now += datetime.timedelta(minutes=5)
         self.account.status = "success"
@@ -291,20 +366,20 @@ class GuideWatchdogRefresh(unittest.TestCase):
         self.run_action("check_now")
         self.run_action("check_now")
         self.assertEqual(self.state()["m3u"]["m3u1"]["updated"], self.now.isoformat())
-        self.assertEqual(self.state()["m3u"]["m3u1"]["failures"], 0)
+        self.assertIsNone(self.state()["m3u"]["m3u1"]["error_since"])
         self.assertEqual(self.sent.call_count, 2)
         self.assertIn("cleared: Playlist 1", self.sent.call_args.args[2])
 
-    def test_success_between_checks_restarts_count_even_if_account_is_already_in_error(self):
+    def test_success_between_checks_restarts_timer_even_if_account_is_already_in_error(self):
         self.record_failure()
         self.scheduled()
-        self.advance_poll_interval()
+        self.now += datetime.timedelta(minutes=10)
         self.scheduled()
         self.now += datetime.timedelta(seconds=1)
         self.account.updated_at = self.now
         self.record_failure()
         self.assertIn("No problems", self.scheduled())
-        self.assertEqual(self.state()["m3u"]["m3u1"]["failures"], 1)
+        self.assertEqual(self.state()["m3u"]["m3u1"]["error_since"], self.now.isoformat())
         self.assertEqual(self.sent.call_count, 2)
         self.assertIn("cleared: Playlist 1", self.sent.call_args.args[2])
 
@@ -339,11 +414,14 @@ class GuideWatchdogRefresh(unittest.TestCase):
 
     def test_deleted_disabled_ignored_and_m3u_off_remove_state_quietly(self):
         victims = [self.account, self.add_account(2), self.add_account(3), self.add_account(4)]
-        self.settings["m3u_fail_count"] = 1
+        self.settings["m3u_error_minutes"] = 0
         self.now += datetime.timedelta(seconds=1)
         for account in victims:
             account.status = "error"
             self.create(event_type="m3u_error", details={"account_name": account.name})
+        self.scheduled()
+        self.sent.assert_not_called()
+        self.now += datetime.timedelta(minutes=1)
         self.scheduled()
         self.sent.assert_called_once()
         self.accounts.remove(victims[0])
@@ -380,7 +458,7 @@ class GuideWatchdogRefresh(unittest.TestCase):
         guide.status = "success"
         with mock.patch.object(gw, "_settings_from_db", return_value=(self.settings, True)):
             gw.scheduled_refresh_check()
-            self.advance_poll_interval()
+            self.now += datetime.timedelta(minutes=10)
             gw.scheduled_refresh_check()
         self.assertEqual(self.state()["problems"]["coverage"], coverage_problem)
         self.assertIn("Still open:", self.sent.call_args.args[2])
@@ -422,7 +500,7 @@ class GuideWatchdogRefresh(unittest.TestCase):
             try:
                 first = workers.submit(self.scheduled)
                 self.assertTrue(first_at_save.wait(5))
-                self.advance_poll_interval()
+                self.now += datetime.timedelta(minutes=10)
                 second = workers.submit(self.scheduled)
                 self.assertTrue(second_at_lock.wait(5))
                 self.assertFalse(second.done())
@@ -430,8 +508,9 @@ class GuideWatchdogRefresh(unittest.TestCase):
             finally:
                 release_first.set()
             self.assertIn("No problems", first.result(timeout=5))
-            self.assertIn("refresh error on 2 checks", second.result(timeout=5))
-        self.assertEqual(self.state()["m3u"]["m3u1"]["failures"], 2)
+            self.assertIn("refresh failing for 10 min", second.result(timeout=5))
+        started = self.now - datetime.timedelta(minutes=10)
+        self.assertEqual(self.state()["m3u"]["m3u1"]["error_since"], started.isoformat())
         self.sent.assert_called_once()
 
     def test_allowlisted_reasons(self):
@@ -478,11 +557,11 @@ class GuideWatchdogRefresh(unittest.TestCase):
             self.sent.assert_not_called()
             self.record_failure(f'{{"credential":"{secret}"}}')
             self.run_action("check_now")
-            self.advance_poll_interval()
+            self.now += datetime.timedelta(minutes=10)
             self.record_failure(f"<html>Invalid response: {secret}</html>")
             self.assertEqual(self.run_action("check_now")["status"], "warning")
             text = self.sent.call_args.args[2]
-            self.assertIn("Playlist 1: refresh error on 2 checks (invalid response)", text)
+            self.assertIn("Playlist 1: refresh failing for 10 min (invalid response)", text)
             self.assertIn("Still open:\n• Guide: HTTP 403", text)
 
             models[0].status = "success"
@@ -514,20 +593,61 @@ class GuideWatchdogRefresh(unittest.TestCase):
         self.assertNotIn("FakeCredential", self.sent.call_args.args[2])
         self.assertNotIn("FakeCredential", self.state_path.read_text())
 
+    def test_upgrade_provisions_only_missing_poll_and_keeps_open_problem(self):
+        guide, = self.stub_epg_models("HTTP 403")
+        self.epg.side_effect = self.collect_epg
+        legacy = self.snapshot(self.settings)
+        legacy["sources"] = [
+            {"id": guide.id, "name": guide.name, "active": True, "status": "error", "ignored": False,
+             "message": "HTTP 403", "updated": self.now.isoformat(), "visible_channels_assigned": 1,
+             "hours_left": 72},
+        ]
+        guide_schedule = {"task": gw.TASK_NAME, "interval": types.SimpleNamespace(every=3, period="hours")}
+        self.settings["check_interval_hours"] = 7
+        for first_check in (lambda: self.run_action("check_now"), self.scheduled, self.poll):
+            with self.subTest(first_check=first_check):
+                self.schedule_tasks.reset_mock()
+                self.schedules.clear()
+                self.schedules["Guide Watchdog check"] = guide_schedule
+                self.state_path.write_text(json.dumps({
+                    "last": legacy, "coverage_basis": gw.COVERAGE_BASIS, "coverage_baseline": 80,
+                    "problems": {"src1": "Guide: HTTP 403"},
+                }))
+                first_check()
+                self.run_action("check_now")
+                self.scheduled()
+                self.poll()
+                self.assertEqual(set(self.schedules), {"Guide Watchdog check", "Guide Watchdog refresh health"})
+                self.assertIs(self.schedules["Guide Watchdog check"], guide_schedule)
+                refresh = self.schedules["Guide Watchdog refresh health"]
+                self.assertEqual((refresh["task"], refresh["interval"].every, refresh["interval"].period),
+                                 (gw.REFRESH_TASK_NAME, 30, "seconds"))
+                self.schedule_tasks.get_or_create.assert_called_once()
+                self.schedule_tasks.update_or_create.assert_not_called()
+                self.sent.assert_not_called()
+                self.assertEqual(self.state()["problems"], {"src1": "Guide: HTTP 403"})
+
+    def test_disabled_plugin_does_not_create_schedules(self):
+        self.config.enabled = False
+        self.assertEqual(gw.scheduled_check(), "disabled")
+        self.poll()
+        self.assertEqual(self.run_action("apply_schedule")["status"], "error")
+        self.assertEqual(self.schedules, {})
+        self.assertFalse(self.state_path.exists())
+
     def test_real_problem_alert_reaches_all_configured_urls(self):
         self.settings["notify_urls"] = "jsons://example.com/first jsons://example.net/second"
         with mock.patch.object(gw, "_notify", wraps=self.notify), mock.patch.object(gw, "urlopen") as http:
             self.record_failure()
             self.scheduled()
             http.assert_not_called()
-            self.advance_poll_interval()
-            self.record_failure()
+            self.now += datetime.timedelta(minutes=10)
             self.scheduled()
             requests = [call.args[0] for call in http.call_args_list]
             self.assertEqual([request.full_url for request in requests],
                              ["https://example.com/first", "https://example.net/second"])
             for request in requests:
-                self.assertIn("Playlist 1: refresh error on 2 checks", json.loads(request.data)["body"])
+                self.assertIn("Playlist 1: refresh failing for 10 min", json.loads(request.data)["body"])
 
     def stub_epg_models(self, message):
         channels = types.ModuleType("apps.channels.models")
@@ -582,7 +702,8 @@ class GuideWatchdogRefresh(unittest.TestCase):
         app = self.enterContext(Celery("guide-watchdog-replay", broker="memory://"))
         published = self.enterContext(mock.patch.object(MemoryChannel, "_put"))
         logs = self.enterContext(self.assertLogs(level="INFO"))
-        module("django.db", close_old_connections=lambda: None)
+        module("django.db", close_old_connections=lambda: None,
+               transaction=types.SimpleNamespace(atomic=nullcontext))
         module("apps.channels.models", Channel=None, Stream=None)
         self.core_models.StreamProfile = None
         self.core_models.CoreSettings = types.SimpleNamespace(get_system_settings=lambda: {})
@@ -619,9 +740,9 @@ class GuideWatchdogRefresh(unittest.TestCase):
         load_functions("apps/connect/utils.py", ("trigger_event",), vars(connect))
         config_query = types.SimpleNamespace(values_list=lambda *args, **kwargs: [gw.PLUGIN_KEY],
                                              first=lambda: types.SimpleNamespace(settings=self.settings, enabled=True))
-        module("apps.plugins.models", PluginConfig=types.SimpleNamespace(
-            objects=types.SimpleNamespace(filter=lambda **kwargs: config_query),
-        ))
+        configs = types.SimpleNamespace(filter=lambda **kwargs: config_query)
+        configs.select_for_update = lambda: configs
+        module("apps.plugins.models", PluginConfig=types.SimpleNamespace(objects=configs))
         tasks_spec = importlib.util.spec_from_file_location("apps.plugins.tasks", root / "apps/plugins/tasks.py")
         tasks = module(tasks_spec.name)
         tasks_spec.loader.exec_module(tasks)
@@ -646,18 +767,9 @@ class GuideWatchdogRefresh(unittest.TestCase):
 
         # Feed the installed schedule into Celery beat and run the serialized
         # task using the same task registry a worker uses.
-        schedules = {}
-
-        def save_schedule(name, defaults):
-            schedules[name] = defaults
-
-        module("django_celery_beat.models", IntervalSchedule=types.SimpleNamespace(
-            HOURS="hours", SECONDS="seconds", objects=types.SimpleNamespace(
-                get_or_create=lambda **fields: (types.SimpleNamespace(**fields), True))),
-            PeriodicTask=types.SimpleNamespace(objects=types.SimpleNamespace(update_or_create=save_schedule)))
         self.assertEqual(self.run_action("apply_schedule")["status"], "ok")
-        self.assertEqual(schedules["Guide Watchdog check"]["interval"].every, 3)
-        refresh = schedules["Guide Watchdog refresh health"]
+        self.assertEqual(self.schedules["Guide Watchdog check"]["interval"].every, 3)
+        refresh = self.schedules["Guide Watchdog refresh health"]
         self.assertEqual((refresh["interval"].every, refresh["interval"].period), (30, "seconds"))
         beat = Scheduler(app=app, lazy=True)
         entry = ScheduleEntry(name="refresh health", task=refresh["task"], app=app,
@@ -694,7 +806,7 @@ class GuideWatchdogRefresh(unittest.TestCase):
 
         def poll():
             index = published.call_count
-            self.advance_poll_interval()
+            self.now += datetime.timedelta(seconds=gw.REFRESH_CHECK_SECONDS)
             beat.apply_async(entry, advance=False)
             self.assertEqual(published.call_count, index + 1)
             task, (args, kwargs, _) = task_message(index, "dvr")
@@ -704,20 +816,19 @@ class GuideWatchdogRefresh(unittest.TestCase):
         error = ("401 Client Error: Unauthorized for url: https://example.invalid/player_api.php"
                  "?username=FakeReplayUser&password=FakeReplayPassword")
         self.account.updated_at = None  # New XC account with no successful refresh or streams.
-        for _ in ("creation", "manual refresh"):
-            self.now += datetime.timedelta(seconds=1)
-            producers["_set_m3u_account_status"](1, "fetching")
-            producers["_set_m3u_account_status"](1, "error", error, account_name=self.account.name, notify_error=True)
-            for index in range(published.call_count):
-                task_args(index)
-            self.assertEqual(published.call_count, 0)
+        producers["_set_m3u_account_status"](1, "fetching")
+        producers["_set_m3u_account_status"](1, "error", error, account_name=self.account.name, notify_error=True)
+        for index in range(published.call_count):
+            task_args(index)
+        self.assertEqual(published.call_count, 0)
         failed_at = self.now
-        poll()
-        self.sent.assert_not_called()
+        for _ in range(20):
+            poll()
+            self.sent.assert_not_called()
         poll()
         self.sent.assert_called_once()
-        self.assertLessEqual((self.now - failed_at).total_seconds(), 60)
-        self.assertIn("refresh error on 2 checks (HTTP 401)", self.sent.call_args.args[2])
+        self.assertEqual((self.now - failed_at).total_seconds(), 630)
+        self.assertIn("refresh failing for 10 min (HTTP 401)", self.sent.call_args.args[2])
         self.epg.assert_not_called()
 
         self.now += datetime.timedelta(seconds=1)
@@ -730,9 +841,9 @@ class GuideWatchdogRefresh(unittest.TestCase):
         self.assertIn("cleared: Playlist 1", self.sent.call_args.args[2])
         self.assertNotIn("FakeReplayPassword", self.state_path.read_text())
 
-        # Keep the success hook queued until two newer failures occurred.
-        for _ in range(2):
-            producers["_set_m3u_account_status"](1, "error", error, account_name=self.account.name, notify_error=True)
+        # Keep the success hook queued until a newer error has qualified.
+        producers["_set_m3u_account_status"](1, "error", error, account_name=self.account.name, notify_error=True)
+        for _ in range(21):
             poll()
         self.assertEqual(self.sent.call_count, 3)
         self.assertEqual(self.run_action(action, params)["status"], "warning")

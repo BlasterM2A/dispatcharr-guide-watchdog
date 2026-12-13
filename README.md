@@ -42,15 +42,14 @@ dispatcharr-guide-watchdog/
   percentage points compared with its usual level. Coverage counts real sources only (not dummy EPGs), and a drop
   must be seen on two checks in a row before it alerts, so a refresh in progress does not trigger it.
 
-M3U checks cover active, unlocked accounts outside the ignore list. Watchdog counts observations of an account in error
-at least 30 seconds apart. The default of two observations alerts for a persistent error within about a minute under
-normal scheduling. A single failed attempt that leaves the account in error can satisfy the threshold. A successful
-refresh starts a new count, even if the account returns to error before the next check. A retry in progress preserves
-the count and any open warning. **Report** and **Status** show the number of error checks.
+M3U checks cover active, unlocked accounts outside the ignore list. Watchdog starts a timer when a check first sees
+an account in error and warns after 10 minutes by default. A retry in progress keeps the timer running and preserves
+any open warning. A successful refresh resets the timer, even if the account returns to error before the next check.
+**Report** and **Status** show when Watchdog first saw the current error.
 The stale check uses the time of the last successful refresh, or the account creation time before the first success.
 Removing, disabling or ignoring an account quietly drops its open problems.
 
-A persistent error can read “Playlist 1: refresh error on 2 checks (HTTP 403).” A stale account can read
+A persistent error can read “Playlist 1: refresh failing for 10 min (HTTP 403).” A stale account can read
 “Playlist 1: no successful refresh for 12 h.” EPG and M3U error alerts use short reasons such as “timed out” or
 “refresh error (see Dispatcharr).” The refresh check reads account and source status directly, so event history
 retention does not affect detection. It picks up EPG errors on the next poll and leaves the coverage debounce on the
@@ -63,10 +62,12 @@ source rows in memory and stores only the short reason.
    [latest release](https://github.com/funkasaur/dispatcharr-guide-watchdog/releases) and import it under
    Dispatcharr → Plugins (or build it with `python3 build.py`).
 2. Approve the requested capabilities and enable **Guide Watchdog**.
-3. On upgrade, use **Reload All Plugins** in Dispatcharr → Plugins after enabling the imported version.
-4. Configure notification destinations, press **Send test alert**, then **Apply schedule**. On upgrade, apply the
-   schedule again to create the 30-second refresh health check.
-5. Press **Check now** to see the current state.
+3. Restart the Dispatcharr container after enabling the imported version. Celery registers plugin task names when
+   workers start.
+4. Configure notification destinations and press **Send test alert**. On a fresh install, press **Apply schedule**
+   to create the full guide check. Use it again when changing the full-check interval.
+5. Press **Check now** to see the current state. The first check creates the 30-second refresh schedule if needed.
+   On upgrade, an existing scheduled check also creates it and preserves the full-check interval.
 
 Requires Dispatcharr 0.34.0 or later.
 
@@ -88,7 +89,7 @@ Requires Dispatcharr 0.34.0 or later.
 | Alert when coverage drops by (points) | 15 | Compared with the usual coverage. |
 | Ignore sources | blank | Comma-separated names of sources you switched off on purpose. |
 | Watch M3U refreshes | On | Check playlist refresh failures and freshness. |
-| Alert after M3U error checks | 2 | Number of error observations, at least 30 seconds apart, before an alert. |
+| Alert after M3U error (minutes) | 10 | Minutes since the first check saw the error. Minimum 1. |
 | M3U stale after (hours) | 0 | Use twice the account's refresh interval. With both values at 0, skip the stale check. Set a positive value to apply the same limit to all watched accounts. |
 | Ignore M3U accounts | blank | Comma-separated account names. |
 | Notification URLs | blank | Masked field for one or more destinations. |
@@ -127,8 +128,7 @@ Guide coverage and alert state live in Dispatcharr's plugin data directory. The 
 
 Starting in 1.3.0, state lives only in Dispatcharr's plugin data folder. To keep state from an earlier
 version, disable the plugin and copy the contents of `/data/plugin_data/guide_watchdog/` into the matching directory above.
-Without the manual copy, the plugin starts fresh. After installing and enabling the plugin, restart the
-Dispatcharr container so the Celery worker registers plugin tasks.
+Without the manual copy, the plugin starts fresh.
 On upgrade from 1.2.2, the plugin keeps open problem IDs and rebuilds their text from safe fields when loading state.
 The next check saves the sanitized snapshot.
 

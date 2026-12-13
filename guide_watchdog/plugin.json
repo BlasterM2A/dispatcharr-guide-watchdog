@@ -58,11 +58,11 @@
       "default": true
     },
     {
-      "id": "m3u_fail_count",
-      "label": "Alert after M3U error checks",
+      "id": "m3u_error_minutes",
+      "label": "Alert after M3U error (minutes)",
       "type": "number",
-      "default": 2,
-      "help_text": "Checks at least 30 seconds apart that see an error without a successful refresh between them."
+      "default": 10,
+      "help_text": "Minutes since the first check saw the error. Minimum 1. Retries in progress keep the timer running."
     },
     {
       "id": "m3u_stale_hours",
@@ -180,7 +180,7 @@
     {
       "id": "apply_schedule",
       "label": "Apply schedule",
-      "description": "Set up the guide and refresh health checks. Run after install, upgrade or an interval change.",
+      "description": "Set up both schedules on a fresh install or apply a new guide check interval.",
       "button_label": "Apply"
     },
     {
