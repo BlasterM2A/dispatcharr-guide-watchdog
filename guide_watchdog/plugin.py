@@ -1,13 +1,14 @@
-"""Guide Watchdog: alerts when an EPG source breaks or the guide runs dry.
+"""Guide Watchdog: monitor EPG listings, guide coverage and M3U refresh health.
 
 When a provider's XMLTV feed starts returning 403/404, Dispatcharr's guide quietly falls back to
 placeholders and nothing alerts. This plugin checks every EPG source on a schedule and
-after each EPG refresh/error, and sends one Telegram/email alert when a problem starts
+after each EPG refresh/error, and sends an alert when a problem starts
 and one when it clears:
   - a source is in error, or has not refreshed for too long
   - a source's newest programme ends within the horizon (guide about to run out)
   - visible channels are assigned to a disabled/erroring source
   - the share of visible channels with listings in the next hours drops sharply
+  - an M3U account fails consecutive refreshes or goes too long without a successful refresh
 EPG Janitor's watchdog can refresh stale sources; this one tells you about it.
 """
 import datetime
@@ -15,14 +16,231 @@ import fcntl
 import json
 import logging
 import os
+import re
 import shutil
-import smtplib
-import ssl
-import urllib.parse
-import urllib.request
-from email.mime.text import MIMEText
 
 from celery import shared_task
+
+# --- notifier: begin ---
+import base64
+import hashlib
+import json as _notify_json
+import smtplib
+import ssl
+from email.message import EmailMessage
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+
+_NOTIFY_SERVICES = {
+    'tgram': 'telegram', 'discord': 'discord', 'slack': 'slack',
+    'ntfy': 'ntfy', 'ntfys': 'ntfy', 'gotify': 'gotify', 'gotifys': 'gotify',
+    'pover': 'pushover', 'json': 'json', 'jsons': 'json', 'mailto': 'email',
+}
+
+
+def _notify_origin(authority, transport):
+    authority = unquote(authority)
+    if any(c in '/?#@' or c.isspace() or ord(c) < 32 for c in authority):
+        raise ValueError
+    origin = urlsplit(f'{transport}://{authority}')
+    if not origin.hostname or origin.port == 0:
+        raise ValueError
+    return origin._replace(netloc=origin.netloc.lower())
+
+
+def _notify_path(path):
+    return '/'.join(quote(unquote(part), safe='') for part in path.split('/'))
+
+
+def _notify_addresses(scheme, value):
+    service = _NOTIFY_SERVICES[scheme]
+    if service in ('telegram', 'discord', 'slack'):
+        parts = tuple(unquote(part) for part in value.split('/'))
+        if not all(parts):
+            raise ValueError
+        if service == 'telegram' and len(parts) >= 2:
+            token, *chats = parts
+            chats = tuple(dict.fromkeys(chats))
+            return (token, *sorted(chats)), [(token, chat) for chat in chats]
+        if (service == 'discord' and len(parts) == 2) or (service == 'slack' and len(parts) == 3):
+            return parts, [parts]
+        raise ValueError
+    if service == 'pushover':
+        user, sep, token = value.partition('@')
+        if not (user and sep and token) or '/' in value or '@' in token:
+            raise ValueError
+        parts = unquote(user), unquote(token)
+    elif service == 'email':
+        server, sep, options = value.partition('?')
+        auth, at, authority = server.rpartition('@')
+        user, colon, password = auth.partition(':')
+        query = parse_qs(options, keep_blank_values=True)
+        security, = query.get('security', ['starttls'])
+        recipients, = query.get('to', [''])
+        recipients = tuple(address.strip() for address in recipients.split(','))
+        if (not sep or (at and not (user and colon))
+                or security not in ('starttls', 'ssl', 'none')
+                or not all('@' in address and '\n' not in address and '\r' not in address for address in recipients)):
+            raise ValueError
+        origin = _notify_origin(authority, 'smtp')
+        port = origin.port or {'starttls': 587, 'ssl': 465, 'none': 25}[security]
+        parts = origin.hostname, port, unquote(user), unquote(password), recipients, security
+    else:
+        transport = 'https' if scheme.endswith('s') else 'http'
+        authority, slash, path = value.partition('/')
+        if scheme == 'ntfy' and not slash and authority:
+            transport, authority, slash, path = 'https', 'ntfy.sh', '/', authority
+        if not slash or (not path and service != 'json'):
+            raise ValueError
+        auth, at, host = authority.rpartition('@')
+        if at and service != 'ntfy':
+            raise ValueError
+        origin = _notify_origin(host, transport).geturl()
+        if service == 'ntfy':
+            user, colon, password = auth.partition(':')
+            if '/' in path or (at and not (user and colon)):
+                raise ValueError
+            parts = origin + '/' + _notify_path(path), unquote(user), unquote(password)
+        elif service == 'gotify':
+            if '/' in path:
+                raise ValueError
+            parts = origin + '/message', unquote(path)
+        else:
+            # Keep the webhook path and query semantics, including escaped delimiters.
+            parts = (origin + '/' + quote(path, safe="/%:@!$&'()*+,;=?[]"),)
+    return parts, [parts]
+
+
+def parse_urls(urls_text):
+    targets, errors = [], []
+    if not isinstance(urls_text, str):
+        return targets, ['target 1: invalid target'] if urls_text is not None else errors
+    for ordinal, url in enumerate(urls_text.split(), 1):
+        scheme, sep, value = url.partition('://')
+        scheme = scheme.lower()
+        service = _NOTIFY_SERVICES.get(scheme) if sep else None
+        if service is None:
+            errors.append(f'target {ordinal}: unsupported scheme')
+            continue
+        label = f'target {ordinal} ({service})'
+        try:
+            normalized, destinations = _notify_addresses(scheme, value)
+        except ValueError:
+            errors.append(f'{label}: invalid target')
+            continue
+        fingerprint = hashlib.sha256(_notify_json.dumps([service, normalized]).encode()).hexdigest()
+        for destination in destinations:
+            key = fingerprint
+            if service == 'telegram':
+                key = hashlib.sha256(f'{fingerprint}:{destination[1]}'.encode()).hexdigest()
+            targets.append((key, service, label, destination))
+    return targets, errors
+
+
+def _notify_post(url, body, timeout, headers=None):
+    if headers is None:
+        headers = {'Content-Type': 'application/json'}
+        body = _notify_json.dumps(body).encode()
+    request = Request(url, data=body, method='POST')
+    # Keep authentication headers on the original request if the endpoint redirects.
+    for name, value in headers.items():
+        request.add_unredirected_header(name, value)
+    with urlopen(request, timeout=timeout, context=ssl.create_default_context()):
+        pass
+
+
+def _notify_email(address, subject, text, timeout):
+    host, port, user, password, recipients, security = address
+    msg = EmailMessage()
+    msg['From'] = user or 'dispatcharr@localhost'
+    msg['To'] = ', '.join(recipients)
+    msg['Subject'] = subject
+    msg.set_content(text)
+    if security == 'ssl':
+        connection = smtplib.SMTP_SSL(host, port, timeout=timeout, context=ssl.create_default_context())
+    else:
+        connection = smtplib.SMTP(host, port, timeout=timeout)
+    with connection as smtp:
+        if security == 'starttls':
+            smtp.starttls(context=ssl.create_default_context())
+        if user:
+            smtp.login(user, password)
+        try:
+            refused = smtp.send_message(msg)
+        except smtplib.SMTPRecipientsRefused as error:
+            refused = error.recipients
+        if refused:
+            code, _ = next(iter(refused.values()))
+            raise smtplib.SMTPResponseException(code, b'')
+
+
+def _notify_send(target, subject, text, timeout):
+    _, service, _, address = target
+    message = f'{subject}\n{text}' if subject else text
+    if service == 'telegram':
+        token, chat = address
+        url = f'https://api.telegram.org/bot{quote(token, safe=":")}/sendMessage'
+        for start in range(0, max(1, len(message)), 3900):
+            _notify_post(url, {'chat_id': chat, 'text': message[start:start + 3900]}, timeout)
+    elif service == 'discord':
+        url = 'https://discord.com/api/webhooks/' + '/'.join(quote(part, safe='') for part in address)
+        for start in range(0, max(1, len(message)), 1900):
+            _notify_post(url, {'content': message[start:start + 1900]}, timeout)
+    elif service == 'slack':
+        url = 'https://hooks.slack.com/services/' + '/'.join(quote(part, safe='') for part in address)
+        _notify_post(url, {'text': message}, timeout)
+    elif service == 'ntfy':
+        url, user, password = address
+        headers = {'Content-Type': 'text/plain; charset=utf-8', 'Title': ' '.join(subject.splitlines()).encode()}
+        if user:
+            headers['Authorization'] = b'Basic ' + base64.b64encode(f'{user}:{password}'.encode())
+        _notify_post(url, text.encode(), timeout, headers)
+    elif service == 'gotify':
+        url, token = address
+        headers = {'Content-Type': 'application/json', 'X-Gotify-Key': token}
+        _notify_post(url, _notify_json.dumps({'title': subject, 'message': text}).encode(), timeout, headers)
+    elif service == 'pushover':
+        user, token = address
+        body = urlencode({'user': user, 'token': token, 'title': subject, 'message': text}).encode()
+        _notify_post('https://api.pushover.net/1/messages.json', body, timeout,
+                     {'Content-Type': 'application/x-www-form-urlencoded'})
+    elif service == 'json':
+        _notify_post(address[0], {'title': subject, 'body': text, 'type': 'info'}, timeout)
+    elif service == 'email':
+        _notify_email(address, subject, text, timeout)
+
+
+def _notify_target(target, subject, text, timeout=20):
+    try:
+        _notify_send(target, subject, text, timeout)
+        return None
+    except HTTPError as error:
+        reason = f'HTTP {error.code}' if isinstance(error.code, int) and 100 <= error.code <= 599 else 'connection failed'
+    except smtplib.SMTPResponseException as error:
+        code = error.smtp_code
+        reason = f'SMTP error {code}' if isinstance(code, int) and 100 <= code <= 599 else 'connection failed'
+    except Exception as error:
+        # urllib wraps some transport errors in URLError. Inspect the type only.
+        cause = getattr(error, 'reason', error)
+        if isinstance(cause, TimeoutError):
+            reason = 'timed out'
+        elif isinstance(cause, ssl.SSLError):
+            reason = 'TLS error'
+        else:
+            reason = 'connection failed'
+    return f'{target[2]}: {reason}'
+
+
+def notify(urls_text, subject, text, timeout=20):
+    targets, errors = parse_urls(urls_text)
+    for target in targets:
+        error = _notify_target(target, subject, text, timeout)
+        if error:
+            errors.append(error)
+    return errors
+# --- notifier: end ---
 
 PLUGIN_KEY = "guide_watchdog"
 TASK_NAME = "guide_watchdog.scheduled_check"
@@ -34,7 +252,9 @@ COVERAGE_BASIS = 2
 
 NOTIFY_FIELDS = [
     {"id": "info_notify", "type": "info", "label": "Alerts",
-     "description": "Telegram needs outbound HTTPS; email needs outbound SMTP (587/465), which some VPS hosts block."},
+     "description": "Configure notification URLs and/or the Telegram and email fields below."},
+    {"id": "notify_urls", "label": "Notification URLs", "type": "string", "input_type": "password", "default": "",
+     "help_text": "Separate URLs with spaces: tgram://, discord://, slack://, ntfy(s)://, gotify(s)://, pover://, json(s)://, mailto://."},
     {"id": "server_label", "label": "Server label", "type": "string", "default": "",
      "help_text": "Name used in alerts, e.g. Living room. Empty = hostname."},
     {"id": "telegram_bot_token", "label": "Telegram bot token", "type": "string", "input_type": "password", "default": ""},
@@ -57,18 +277,25 @@ FIELDS = [
     {"id": "coverage_drop_points", "label": "Alert when coverage drops by (percentage points)", "type": "number", "default": 15},
     {"id": "ignore_sources", "label": "Ignore sources (comma-separated names)", "type": "string", "default": "",
      "help_text": "Sources you have switched off on purpose and do not want reported."},
+    {"id": "m3u_enabled", "label": "Watch M3U refreshes", "type": "boolean", "default": True},
+    {"id": "m3u_fail_count", "label": "Alert after consecutive M3U refresh failures", "type": "number", "default": 2},
+    {"id": "m3u_stale_hours", "label": "M3U stale after (hours)", "type": "number", "default": 0,
+     "help_text": "0 = twice each account's refresh interval. Accounts with interval 0 skip the automatic stale check."},
+    {"id": "ignore_m3u_accounts", "label": "Ignore M3U accounts (comma-separated names)", "type": "string", "default": ""},
 ] + NOTIFY_FIELDS
 
 ACTIONS = [
-    {"id": "check_now", "label": "Check now", "description": "Check every EPG source and guide coverage now; alerts on new problems.",
+    {"id": "check_now", "label": "Check now", "description": "Check EPG sources, guide coverage and M3U refresh health now.",
      "button_label": "Check", "button_color": "blue"},
-    {"id": "report", "label": "Report", "description": "Per-source status, newest listing, channels assigned, coverage.", "button_label": "Show"},
+    {"id": "report", "label": "Report", "description": "EPG source status, guide coverage and M3U refresh health.", "button_label": "Show"},
     {"id": "apply_schedule", "label": "Apply schedule", "description": "Create or update the periodic check (run after changing the interval).",
      "button_label": "Apply"},
-    {"id": "test_alert", "label": "Send test alert", "description": "Send a test message to the configured Telegram chat and email.", "button_label": "Test"},
+    {"id": "test_alert", "label": "Send test alert", "description": "Send a test message to all configured destinations.", "button_label": "Test"},
     {"id": "status", "label": "Status", "description": "Last check, open problems and schedule.", "button_label": "Status"},
     {"id": "on_epg_event", "label": "After EPG refresh/error (automatic)", "description": "Runs by itself when an EPG source refreshes or fails.",
      "events": ["epg_refresh", "epg_error"], "button_label": "Run"},
+    {"id": "on_m3u_event", "label": "After M3U refresh/error (automatic)", "description": "Checks M3U refresh health after playlist events.",
+     "events": ["m3u_refresh", "m3u_error"], "button_label": "Run"},
 ]
 
 
@@ -173,37 +400,34 @@ def _label(settings):
     return settings.get("server_label") or os.uname().nodename
 
 
-def _notify(settings, subject, text):
-    """Send to Telegram and/or email; return list of delivery errors (never raises)."""
-    errors = []
-    token, chat = (settings.get("telegram_bot_token") or "").strip(), str(settings.get("telegram_chat_id") or "").strip()
+def _notify_urls(settings):
+    urls = [settings.get("notify_urls") or ""]
+    token = (settings.get("telegram_bot_token") or "").strip()
+    chat = str(settings.get("telegram_chat_id") or "").strip()
     if token and chat:
-        body = f"{subject}\n\n{text}"
-        for i in range(0, len(body), 3900):  # Telegram limit 4096; split, never drop
-            data = urllib.parse.urlencode({"chat_id": chat, "text": body[i:i + 3900], "disable_web_page_preview": "true"}).encode()
-            try:
-                urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=20).read()
-            except Exception as e:
-                errors.append(f"telegram: {e}")
-                break
-    to = [a.strip() for a in (settings.get("notify_email") or "").split(",") if a.strip()]
-    if to and settings.get("smtp_host"):
-        msg = MIMEText(text, "plain", "utf-8")
-        sender = settings.get("smtp_username") or "dispatcharr@localhost"
-        msg["Subject"], msg["From"], msg["To"] = subject, sender, ", ".join(to)
+        urls.append(f"tgram://{quote(token, safe=':')}/{quote(chat, safe='')}")
+
+    recipients = [address.strip() for address in (settings.get("notify_email") or "").split(",") if address.strip()]
+    host = (settings.get("smtp_host") or "").strip()
+    if recipients and host:
+        user = settings.get("smtp_username") or ""
+        password = settings.get("smtp_password") or ""
+        auth = f"{quote(user, safe='')}:{quote(password, safe='')}@" if user else ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
         try:
-            host, port, sec = settings["smtp_host"], int(settings.get("smtp_port") or 587), settings.get("smtp_security", "starttls")
-            server = smtplib.SMTP_SSL(host, port, timeout=30, context=ssl.create_default_context()) if sec == "ssl" else smtplib.SMTP(host, port, timeout=30)
-            if sec == "starttls":
-                server.starttls(context=ssl.create_default_context())
-            if settings.get("smtp_username"):
-                server.login(settings["smtp_username"], settings.get("smtp_password") or "")
-            server.sendmail(sender, to, msg.as_string())
-            server.quit()
-        except Exception as e:
-            errors.append(f"email: {e}")
-    for e in errors:
-        LOGGER.warning("Guide Watchdog alert delivery failed: %s", e)
+            port = int(settings.get("smtp_port") or 587)
+        except (TypeError, ValueError, OverflowError):
+            port = "invalid"
+        options = urlencode({"to": ",".join(recipients), "security": settings.get("smtp_security", "starttls")})
+        urls.append(f"mailto://{auth}{quote(host, safe='[]:')}:{port}?{options}")
+    return " ".join(urls).strip()
+
+
+def _notify(settings, subject, text):
+    errors = notify(_notify_urls(settings), subject, text)
+    for error in errors:
+        LOGGER.warning("%s", error)
     return errors
 
 
@@ -220,6 +444,52 @@ def _visible_channel_ids():
     from apps.channels.models import Channel, ChannelProfileMembership
     ids = set(ChannelProfileMembership.objects.filter(enabled=True).values_list("channel_id", flat=True))
     return ids or set(Channel.objects.values_list("id", flat=True))
+
+
+REFRESH_REASONS = {
+    "timeout": "timed out",
+    "connection_refused": "connection refused",
+    "connection_failed": "connection failed",
+    "dns": "DNS lookup failed",
+    "tls": "SSL error",
+    "no_streams": "no streams returned",
+    "auth": "authentication failed",
+    "invalid_response": "invalid response",
+    "expired": "account expired",
+    "disabled": "account disabled",
+    "unknown": "refresh error (see Dispatcharr)",
+}
+
+REFRESH_PATTERNS = {
+    "timeout": r"timed out|time[ -]?out",
+    "connection_refused": r"connection refused",
+    "connection_failed": r"connection failed|failed to establish a new connection|connection reset",
+    "dns": r"dns lookup failed|name resolution|name or service not known|getaddrinfo failed|failed to resolve",
+    "tls": r"ssl[ _-]?error|tls[ _-]?error|certificate verify failed",
+    "no_streams": r"no streams returned|no streams found",
+    "auth": r"authentication failed|invalid credentials",
+    "invalid_response": r"invalid response",
+    "expired": r"account (?:has )?expired",
+    "disabled": r"account (?:is )?disabled",
+}
+
+
+def _refresh_reason(message):
+    message = message or ""
+    http = re.search(r"\bHTTP(?: error)?[: ]+([1-5][0-9]{2})\b|\b([1-5][0-9]{2}) (?:Client|Server) Error\b",
+                     message, re.IGNORECASE)
+    if http:
+        return int(http.group(1) or http.group(2))
+    for code, pattern in REFRESH_PATTERNS.items():
+        if re.search(pattern, message, re.IGNORECASE):
+            return code
+    return "unknown"
+
+
+def _reason_text(reason):
+    if isinstance(reason, int) and 100 <= reason <= 599:
+        return f"HTTP {reason}"
+    return REFRESH_REASONS.get(reason, REFRESH_REASONS["unknown"])
 
 
 def _collect(settings):
@@ -241,7 +511,8 @@ def _collect(settings):
         horizon = newest.get(s.id)
         sources.append({
             "id": s.id, "name": s.name, "type": s.source_type, "active": s.is_active, "status": s.status,
-            "message": (s.last_message or "")[:200], "updated": s.updated_at.isoformat() if s.updated_at else None,
+            "reason": _refresh_reason(s.last_message) if s.status == "error" else None,
+            "updated": s.updated_at.isoformat() if s.updated_at else None,
             "newest_listing": horizon.isoformat() if horizon else None,
             "hours_left": round((horizon - now).total_seconds() / 3600, 1) if horizon else None,
             "visible_channels_assigned": assigned.get(s.id, 0), "ignored": s.name.lower() in ignore,
@@ -269,10 +540,10 @@ def _problems(snap, settings, prev_cov):
         key = f"src{s['id']}"
         if not s["active"]:
             if s["visible_channels_assigned"]:
-                probs[key] = f"{s['name']}: disabled but {s['visible_channels_assigned']} visible channels use it ({s['message'] or s['status']})"
+                probs[key] = f"{s['name']}: disabled but {s['visible_channels_assigned']} visible channels use it ({s['status']})"
             continue
         if s["status"] == "error":
-            probs[key] = f"{s['name']}: refresh error: {s['message']}"
+            probs[key] = f"{s['name']}: {_reason_text(s.get('reason'))}"
         elif s["updated"] and (now - datetime.datetime.fromisoformat(s["updated"])).total_seconds() > stale_h * 3600:
             probs[key] = f"{s['name']}: no refresh for {round((now - datetime.datetime.fromisoformat(s['updated'])).total_seconds() / 3600)} h"
         elif s["hours_left"] is None and s["visible_channels_assigned"]:
@@ -285,11 +556,31 @@ def _problems(snap, settings, prev_cov):
     return probs
 
 
-def _do_check(settings, trigger):
-    state_path = os.path.join(_data_dir(), "state.json")
+def _load_state(path, settings):
+    state = _load_json(path, {})
+    if state.get("safe_alert_text"):
+        return state
+
+    # A 1.2.2 problem value could contain an exception or provider response.
+    # Keep its key for deduplication and reconstruct the explanation from the last snapshot.
+    snap = state.get("last") or {}
+    sources = snap.get("sources", [])
+    for source in sources:
+        message = source.pop("message", None)
+        source["reason"] = _refresh_reason(message) if source["status"] == "error" else None
+    rebuilt = _problems(snap, settings, state.get("coverage_baseline")) if "checked" in snap else {}
+    fallback = {f"src{source['id']}": f"{source['name']}: previous EPG problem" for source in sources}
+    fallback["coverage"] = "Previous guide coverage drop"
+    state["problems"] = {
+        key: rebuilt.get(key, fallback.get(key, "Previous EPG problem"))
+        for key in state.get("problems", {})
+    }
+    state["safe_alert_text"] = True
+    return state
+
+
+def _check_epg(settings, state, prev, trigger):
     snap = _collect(settings)
-    state = _load_json(state_path, {})
-    prev = state.get("problems", {})
     if state.get("coverage_basis") != COVERAGE_BASIS:
         # Old numbers are on another scale: start the baseline over and drop the old coverage problem quietly.
         state.update({"coverage_basis": COVERAGE_BASIS, "coverage_baseline": None, "coverage_low": 0})
@@ -304,41 +595,141 @@ def _do_check(settings, trigger):
         snap["coverage_pending"] = True
     if "coverage" not in probs and not snap.get("coverage_pending"):
         state["coverage_baseline"] = snap["coverage_pct"] if base_cov is None else max(snap["coverage_pct"], round(base_cov * 0.9 + snap["coverage_pct"] * 0.1, 1))
+    state.update({"last": snap, "last_trigger": trigger})
+    return probs
 
-    new = {k: v for k, v in probs.items() if prev.get(k) != v and k not in prev}
-    cleared = {k: v for k, v in prev.items() if k not in probs}
+
+def _check_m3u(settings, state, prev, event):
+    accounts = []
+    if settings.get("m3u_enabled", True):
+        from apps.m3u.models import M3UAccount
+
+        ignored = {name.strip().lower() for name in (settings.get("ignore_m3u_accounts") or "").split(",")}
+        accounts = [account for account in M3UAccount.objects.filter(is_active=True, locked=False).order_by("name")
+                    if account.name.lower() not in ignored]
+
+    if event:
+        event_name, payload = event
+        account_id = next((account.id for account in accounts if account.name == payload.get("account_name")), None)
+        if account_id is None:
+            return None
+
+    now = _now()
+    threshold = max(1, int(settings.get("m3u_fail_count") or 2))
+    stale_hours = float(settings.get("m3u_stale_hours") or 0)
+    previous = state.get("m3u", {})
+    observations, probs = {}, {}
+    for account in accounts:
+        key = f"m3u{account.id}"
+        old = previous.get(key, {})
+        last_failure = old.get("last_failure")
+        count, reason = old.get("failures", 0), old.get("reason")
+        if last_failure and account.updated_at and account.updated_at > datetime.datetime.fromisoformat(last_failure):
+            count, last_failure, reason = 0, None, None
+
+        if event and account.id == account_id:
+            if event_name == "m3u_refresh":
+                count, last_failure, reason = 0, None, None
+            elif account.status == "error":
+                count += 1
+                last_failure = now.isoformat()
+                reason = _refresh_reason(payload.get("message") or account.last_message)
+
+        observations[key] = {
+            "name": account.name, "status": account.status, "failures": count,
+            "last_failure": last_failure, "reason": reason,
+            "updated": account.updated_at.isoformat() if account.updated_at else None,
+        }
+        issues = []
+        if count >= threshold:
+            issues.append(f"{account.name}: refresh failed {count} times in a row ({_reason_text(reason)})")
+        limit = stale_hours or 2 * account.refresh_interval
+        hours_since_success = (now - (account.updated_at or account.created_at)).total_seconds() / 3600
+        if limit > 0 and hours_since_success > limit:
+            issues.append(f"{account.name}: no successful refresh for {round(hours_since_success)} h")
+        if issues:
+            probs[key] = ". ".join(issues)
+
+    for key in previous.keys() - observations.keys():
+        prev.pop(key, None)
+    state["m3u"] = observations
+    return probs
+
+
+def _coverage_text(snap, settings):
+    if not snap:
+        return "Guide coverage has not been checked yet."
+    return (f"Coverage: {snap['covered']}/{snap['channels_with_epg']} channels on a real guide source have listings "
+            f"in the next {settings.get('coverage_hours') or 24} h ({snap['coverage_pct']}%).")
+
+
+def _do_check(settings, trigger, m3u_event=None):
+    data_dir = _data_dir()
+    state_path = os.path.join(data_dir, "state.json")
+    with open(os.path.join(data_dir, ".state.lock"), "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = _load_state(state_path, settings)
+        prev = state["problems"]
+        m3u_probs = _check_m3u(settings, state, prev, m3u_event)
+        if m3u_probs is None:
+            return {"status": "ok", "message": "M3U event ignored."}
+        if m3u_event:
+            probs = {key: text for key, text in prev.items() if not key.startswith("m3u")}
+        else:
+            probs = _check_epg(settings, state, prev, trigger)
+        probs.update(m3u_probs)
+
+        new = {key: text for key, text in probs.items() if key not in prev}
+        cleared = {key: text for key, text in prev.items() if key not in probs}
+        coverage = _coverage_text(state.get("last"), settings)
+        if new or cleared:
+            lines = [f"🔴 {v}" for v in new.values()] + [f"🟢 cleared: {v}" for v in cleared.values()]
+            still = [v for k, v in probs.items() if k not in new]
+            if still:
+                lines.append("\nStill open:\n" + "\n".join(f"• {v}" for v in still))
+            lines.append("\n" + coverage)
+            icon = "⚠️" if new else "✅"
+            subject = f"{icon} Guide Watchdog ({_label(settings)}): {len(probs)} open problem(s)"
+        state["problems"] = probs
+        _save_json(state_path, state)
+
     if new or cleared:
-        lines = [f"🔴 {v}" for v in new.values()] + [f"🟢 cleared: {v}" for v in cleared.values()]
-        still = [v for k, v in probs.items() if k not in new]
-        if still:
-            lines.append("\nStill open:\n" + "\n".join(f"• {v}" for v in still))
-        lines.append(f"\nCoverage: {snap['covered']}/{snap['channels_with_epg']} channels on a real guide source have listings "
-                     f"in the next {settings.get('coverage_hours') or 24} h ({snap['coverage_pct']}%).")
-        icon = "⚠️" if new else "✅"
-        subject = f"{icon} Guide Watchdog ({_label(settings)}): {len(probs)} open problem(s)"
         errs = _notify(settings, subject, "\n".join(lines))
         _system_event("guide_watchdog_alert", new=len(new), cleared=len(cleared), open=len(probs), trigger=trigger, delivery_errors=errs)
 
-    state.update({"problems": probs, "last": snap, "last_trigger": trigger})
-    _save_json(state_path, state)
     msg = "\n".join(f"• {v}" for v in probs.values()) or "No problems."
-    return {"status": "warning" if probs else "ok",
-            "message": f"{msg}\n\nCoverage {snap['coverage_pct']}% ({snap['covered']}/{snap['channels_with_epg']} channels on real sources)."}
+    return {"status": "warning" if probs else "ok", "message": f"{msg}\n\n{coverage}"}
 
 
-def _report():
-    st = _load_json(os.path.join(_data_dir(), "state.json"), {})
+def _m3u_status(state):
+    rows = []
+    for account in state.get("m3u", {}).values():
+        status = account["status"]
+        if account["failures"]:
+            status += f", {account['failures']} confirmed failure(s)"
+        elif status == "error":
+            status = "observed error, not yet confirmed"
+        updated = str(account["updated"])[:16] if account["updated"] else "never"
+        rows.append(f"• {account['name']}: {status}, last successful refresh {updated}")
+    return "\nM3U refresh health:\n" + "\n".join(rows) if rows else ""
+
+
+def _report(settings):
+    st = _load_state(os.path.join(_data_dir(), "state.json"), settings)
     snap = st.get("last")
+    m3u = _m3u_status(st)
+    problems = "\n".join(f"• {text}" for text in st["problems"].values())
+    open_problems = "\n\nOpen problems:\n" + problems if problems else ""
     if not snap:
-        return {"status": "ok", "message": "No check has run yet."}
+        return {"status": "ok", "message": "No EPG check has run yet." + m3u + open_problems}
     rows = []
     for s in snap["sources"]:
         left = f"{s['hours_left']} h left" if s["hours_left"] is not None else "no listings"
         rows.append(f"• {s['name']} [{'on' if s['active'] else 'off'}{', ignored' if s['ignored'] else ''}] {s['status']}, {left}, "
                     f"{s['visible_channels_assigned']} visible ch, refreshed {str(s['updated'])[:16]}")
     return {"status": "ok", "message": f"Checked {snap['checked'][:16]} UTC ({st.get('last_trigger')})\n" + "\n".join(rows) +
-            f"\n\nCoverage {snap['coverage_pct']}% ({snap['covered']}/{snap.get('channels_with_epg')}); baseline {st.get('coverage_baseline')}%",
-            "snapshot": snap}
+            f"\n\nCoverage {snap['coverage_pct']}% ({snap['covered']}/{snap.get('channels_with_epg')}); baseline {st.get('coverage_baseline')}%" +
+            m3u + open_problems, "snapshot": snap}
 
 
 def _ensure_schedule(settings):
@@ -362,16 +753,16 @@ def scheduled_check():
 
 class Plugin:
     name = "Guide Watchdog"
-    version = "1.2.2"
-    description = ("Alerts by Telegram/email when an EPG source errors, stops refreshing or is about to run out of "
-                   "listings, or guide coverage drops; one alert when it starts, one when it clears.")
+    version = "1.3.0"
+    description = ("EPG and M3U refresh monitoring with alerts for failures, stale data, expiring listings and "
+                   "drops in guide coverage.")
     author = "funkasaur"
     license = "MIT"
     help_url = "https://github.com/funkasaur/dispatcharr-guide-watchdog"
     repo_url = "https://github.com/funkasaur/dispatcharr-guide-watchdog"
     manifest_version = 2
     min_dispatcharr_version = "v0.34.0"
-    # background_tasks: check every few hours on Celery beat; outbound_network: optional Telegram/SMTP alerts.
+    # background_tasks: check every few hours on Celery beat; outbound_network: optional alerts.
     capabilities = ["background_tasks", "outbound_network"]
     fields = FIELDS
     actions = ACTIONS
@@ -383,29 +774,35 @@ class Plugin:
         if action == "check_now":
             return _do_check(settings, "manual")
         if action == "on_epg_event":
-            return _do_check(settings, f"epg event {params.get('source_name', '')}".strip())
+            payload = params.get("payload") or params
+            return _do_check(settings, f"epg event {payload.get('source_name', '')}".strip())
+        if action == "on_m3u_event":
+            event = params.get("event")
+            payload = params.get("payload") or {}
+            if event not in ("m3u_refresh", "m3u_error") or not payload.get("account_name"):
+                return {"status": "ok", "message": "M3U event ignored."}
+            return _do_check(settings, event, m3u_event=(event, payload))
         if action == "report":
-            return _report()
+            return _report(settings)
         if action == "apply_schedule":
             return {"status": "ok", "message": _ensure_schedule(settings)}
         if action == "status":
-            st = _load_json(os.path.join(_data_dir(), "state.json"), {})
+            st = _load_state(os.path.join(_data_dir(), "state.json"), settings)
             try:
                 from django_celery_beat.models import PeriodicTask
                 pt = PeriodicTask.objects.filter(task=TASK_NAME).first()
                 sched = f"{pt.interval} enabled={pt.enabled} last_run={pt.last_run_at}" if pt else "not scheduled"
-            except Exception as e:
-                sched = f"unknown ({e})"
+            except Exception:
+                sched = "unknown"
             snap = st.get("last") or {}
             probs = "\n".join(f"• {v}" for v in st.get("problems", {}).values()) or "none"
             return {"status": "ok", "message": f"Last check: {str(snap.get('checked'))[:16]} UTC ({st.get('last_trigger')})\n"
                                                f"Coverage {snap.get('coverage_pct')}% ({snap.get('covered')}/{snap.get('channels_with_epg')} on real sources), "
                                                f"baseline {st.get('coverage_baseline')}%, low checks {st.get('coverage_low', 0)}\n"
-                                               f"Open: {probs}\nSchedule: {sched}"}
+                                               f"Open: {probs}\nSchedule: {sched}" + _m3u_status(st)}
         if action == "test_alert":
-            if not ((settings.get("telegram_bot_token") and settings.get("telegram_chat_id")) or
-                    (settings.get("notify_email") and settings.get("smtp_host"))):
-                return {"status": "error", "message": "No Telegram chat or email configured."}
+            if not _notify_urls(settings):
+                return {"status": "error", "message": "No notification destinations configured."}
             errs = _notify(settings, f"✅ Guide Watchdog ({_label(settings)}) test", "Test alert from the Guide Watchdog plugin.")
-            return {"status": "error" if errs else "ok", "message": "; ".join(errs) or "Sent."}
+            return {"status": "error" if errs else "ok", "message": "\n".join(errs) or "Sent."}
         return {"status": "error", "message": f"Unknown action {action}"}

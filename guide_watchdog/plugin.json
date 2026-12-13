@@ -1,7 +1,7 @@
 {
   "name": "Guide Watchdog",
-  "version": "1.2.2",
-  "description": "Alerts by Telegram/email when an EPG source errors, stops refreshing or is about to run out of listings, or guide coverage drops; one alert when it starts, one when it clears.",
+  "version": "1.3.0",
+  "description": "EPG and M3U refresh monitoring with alerts for failures, stale data, expiring listings and drops in guide coverage.",
   "author": "funkasaur",
   "help_url": "https://github.com/funkasaur/dispatcharr-guide-watchdog",
   "license": "MIT",
@@ -52,10 +52,43 @@
       "help_text": "Sources you have switched off on purpose and do not want reported."
     },
     {
+      "id": "m3u_enabled",
+      "label": "Watch M3U refreshes",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "id": "m3u_fail_count",
+      "label": "Alert after consecutive M3U refresh failures",
+      "type": "number",
+      "default": 2
+    },
+    {
+      "id": "m3u_stale_hours",
+      "label": "M3U stale after (hours)",
+      "type": "number",
+      "default": 0,
+      "help_text": "0 = twice each account's refresh interval. Accounts with interval 0 skip the automatic stale check."
+    },
+    {
+      "id": "ignore_m3u_accounts",
+      "label": "Ignore M3U accounts (comma-separated names)",
+      "type": "string",
+      "default": ""
+    },
+    {
       "id": "info_notify",
       "type": "info",
       "label": "Alerts",
-      "description": "Telegram needs outbound HTTPS; email needs outbound SMTP (587/465), which some VPS hosts block."
+      "description": "Configure notification URLs and/or the Telegram and email fields below."
+    },
+    {
+      "id": "notify_urls",
+      "label": "Notification URLs",
+      "type": "string",
+      "input_type": "password",
+      "default": "",
+      "help_text": "Separate URLs with spaces: tgram://, discord://, slack://, ntfy(s)://, gotify(s)://, pover://, json(s)://, mailto://."
     },
     {
       "id": "server_label",
@@ -133,14 +166,14 @@
     {
       "id": "check_now",
       "label": "Check now",
-      "description": "Check every EPG source and guide coverage now; alerts on new problems.",
+      "description": "Check EPG sources, guide coverage and M3U refresh health now.",
       "button_label": "Check",
       "button_color": "blue"
     },
     {
       "id": "report",
       "label": "Report",
-      "description": "Per-source status, newest listing, channels assigned, coverage.",
+      "description": "EPG source status, guide coverage and M3U refresh health.",
       "button_label": "Show"
     },
     {
@@ -152,7 +185,7 @@
     {
       "id": "test_alert",
       "label": "Send test alert",
-      "description": "Send a test message to the configured Telegram chat and email.",
+      "description": "Send a test message to all configured destinations.",
       "button_label": "Test"
     },
     {
@@ -168,6 +201,16 @@
       "events": [
         "epg_refresh",
         "epg_error"
+      ],
+      "button_label": "Run"
+    },
+    {
+      "id": "on_m3u_event",
+      "label": "After M3U refresh/error (automatic)",
+      "description": "Checks M3U refresh health after playlist events.",
+      "events": [
+        "m3u_refresh",
+        "m3u_error"
       ],
       "button_label": "Run"
     }

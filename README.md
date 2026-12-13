@@ -1,6 +1,6 @@
 <h1 align="center">Guide Watchdog for Dispatcharr</h1>
 
-<p align="center">Detect stale or incomplete TV guide data in Dispatcharr.</p>
+<p align="center">Monitor TV guide coverage and playlist refreshes in Dispatcharr.</p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/funkasaur/dispatcharr-guide-watchdog"></a>
@@ -14,13 +14,14 @@ A [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) plugin that tells yo
 break, before viewers see "No information" everywhere.
 
 When a provider's XMLTV feed starts returning 403/404, stops updating, or gets shorter, Dispatcharr keeps the old
-listings until they run out and then quietly shows placeholders. Guide Watchdog checks every EPG source on a schedule
-and after each EPG refresh or error, and sends one alert when a problem starts and one when it clears.
+listings until they run out and then quietly shows placeholders. Guide Watchdog checks EPG sources and M3U accounts
+on a schedule and after their refresh events. It sends one alert when a problem starts and one when it clears.
 
 ## Features
 
 - Checks source freshness, listing horizons and channel coverage.
-- Sends alerts when issues start and clear.
+- Checks M3U accounts for consecutive refresh failures and stale data.
+- Sends problem and recovery alerts to all configured destinations.
 
 ## Repository structure
 
@@ -40,8 +41,15 @@ dispatcharr-guide-watchdog/
   percentage points compared with its usual level. Coverage counts real sources only (not dummy EPGs), and a drop
   must be seen on two checks in a row before it alerts, so a refresh in progress does not trigger it.
 
-It only reads; it never refreshes, edits or re-assigns EPG. (EPG Janitor can refresh stale sources; Guide Watchdog
-tells you that something needs attention.)
+M3U checks cover active, unlocked accounts outside the ignore list. Only a Dispatcharr `m3u_error` event for an account
+still in error counts toward the consecutive failure threshold. **Report** and **Status** show an error seen before its
+event as “observed error, not yet confirmed.” A refresh event or a newer successful refresh resets the count.
+The stale check uses the time of the last successful refresh, or the account creation time before the first success.
+Removing, disabling or ignoring an account quietly drops its open problems.
+
+A repeated failure can read “Playlist 1: refresh failed 2 times in a row (HTTP 403).” A stale account can read
+“Playlist 1: no successful refresh for 12 h.” EPG and M3U error alerts use short reasons such as “timed out” or
+“refresh error (see Dispatcharr).” Guide Watchdog reads source, channel and account data.
 
 ## Install
 
@@ -49,8 +57,9 @@ tells you that something needs attention.)
    [latest release](https://github.com/funkasaur/dispatcharr-guide-watchdog/releases) and import it under
    Dispatcharr → Plugins (or build it with `python3 build.py`).
 2. Approve the requested capabilities and enable **Guide Watchdog**.
-3. Fill in Telegram and/or email, press **Send test alert**, then **Apply schedule**.
-4. Press **Check now** to see the current state.
+3. On upgrade, use **Reload All Plugins** in Dispatcharr → Plugins after enabling the imported version.
+4. Configure notification destinations, press **Send test alert**, then **Apply schedule**.
+5. Press **Check now** to see the current state.
 
 Requires Dispatcharr 0.34.0 or later.
 
@@ -59,7 +68,7 @@ Requires Dispatcharr 0.34.0 or later.
 | Capability | Why |
 |---|---|
 | Run background tasks | The periodic check runs on Celery beat. |
-| Access external network services | Only the optional Telegram/email alerts. There is no telemetry. |
+| Access external network services | Sends alerts to the notification destinations you configure. |
 
 ## Settings
 
@@ -71,12 +80,38 @@ Requires Dispatcharr 0.34.0 or later.
 | Coverage window (hours ahead) | 24 | A channel counts as covered with any listing in this window. |
 | Alert when coverage drops by (points) | 15 | Compared with the usual coverage. |
 | Ignore sources | blank | Comma-separated names of sources you switched off on purpose. |
-| Server label, Telegram, email | blank | Optional alert settings. |
+| Watch M3U refreshes | On | Check playlist refresh failures and freshness. |
+| Alert after consecutive M3U refresh failures | 2 | Number of confirmed failures before an alert. |
+| M3U stale after (hours) | 0 | Use twice the account's refresh interval. With both values at 0, skip the stale check. Set a positive value to apply the same limit to all watched accounts. |
+| Ignore M3U accounts | blank | Comma-separated account names. |
+| Notification URLs | blank | Masked field for one or more destinations. |
+| Server label, Telegram, email | blank | Optional label and existing Telegram and SMTP settings. |
+
+### Notification URLs
+
+Separate URLs with spaces in the settings form. The API also accepts newlines. Percent-encode spaces and reserved
+characters inside tokens, credentials and paths. Each URL and any destination configured through the existing
+Telegram or email fields receives the alert.
+
+| Destination | URL format |
+|---|---|
+| Telegram | `tgram://<bot_token>/<chat_id>[/<chat_id>...]` |
+| Discord | `discord://<webhook_id>/<webhook_token>` |
+| Slack | `slack://<T>/<B>/<token>` |
+| ntfy | `ntfy://[user:pass@]host/topic` or `ntfys://[user:pass@]host/topic` for HTTPS. `ntfy://topic` uses the hosted service over HTTPS. |
+| Gotify | `gotify://host/<token>` or `gotifys://host/<token>` for HTTPS. |
+| Pushover | `pover://<user_key>@<app_token>` |
+| JSON webhook | `json://host/path` or `jsons://host/path` for HTTPS. Posts `title`, `body` and `type`. |
+| SMTP | `mailto://[user:pass@]smtp-host[:port]?to=a@example.com,b@example.com&security=starttls`. Security can be `starttls`, `ssl` or `none`. |
+
+For an SMTP relay without authentication, leave the username and password fields blank or omit `user:pass@` from
+the URL. The relay receives mail from `dispatcharr@localhost`.
 
 ## Actions
 
-Check now · Report · Apply schedule · Send test alert · Status. A check also runs by itself after Dispatcharr's EPG
-refresh/error events.
+**Check now**, **Report**, **Apply schedule**, **Send test alert**, and **Status** are available from Plugins.
+EPG refresh and error events trigger checks automatically. M3U refresh and error events check playlist health
+independently of the EPG coverage checks.
 
 ## Storage
 
@@ -84,6 +119,8 @@ Guide coverage and alert state live in Dispatcharr's plugin data directory. The 
 `/data/plugins/_data/guide-watchdog/` for a registry install or `/data/plugins/_data/guide_watchdog/` for a ZIP import.
 On first use of an empty state directory, the plugin copies saved state once from
 `/data/plugin_data/guide_watchdog/` if present.
+On upgrade from 1.2.2, the plugin keeps open problem IDs and rebuilds their text from safe fields when loading state.
+The next check saves the sanitized snapshot.
 
 ## Development
 
