@@ -46,6 +46,8 @@ M3U checks cover active, unlocked accounts outside the ignore list. Watchdog sta
 an account in error and warns after 10 minutes by default. A retry in progress keeps the timer running and preserves
 any open warning. A successful refresh resets the timer, even if the account returns to error before the next check.
 **Report** and **Status** show when Watchdog first saw the current error.
+Watchdog only reads; it never refreshes, edits or re-assigns EPG or playlists. (EPG Janitor can refresh stale sources;
+Guide Watchdog tells you that something needs attention.)
 The stale check uses the time of the last successful refresh, or the account creation time before the first success.
 Removing, disabling or ignoring an account quietly drops its open problems.
 
